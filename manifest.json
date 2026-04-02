@@ -1,0 +1,11 @@
+{
+  "domain": "fritz_mesh_viz",
+  "name": "Fritz!Box Mesh Visualization",
+  "version": "1.0.0",
+  "documentation": "https://github.com/yourname/fritz-mesh-viz",
+  "requirements": [],
+  "dependencies": ["frontend", "panel_custom", "websocket_api"],
+  "codeowners": [],
+  "config_flow": true,
+  "iot_class": "local_polling"
+}

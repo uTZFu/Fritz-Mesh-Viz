@@ -1,0 +1,202 @@
+# Fritz!Box Mesh Visualization for Home Assistant
+
+[![HACS Custom Repository](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
+[![Home Assistant](https://img.shields.io/badge/Home%20Assistant-2024.1%2B-blue.svg)](https://www.home-assistant.io/)
+[![FRITZ!OS](https://img.shields.io/badge/FRITZ!OS-8.x-red.svg)](https://avm.de)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+A custom Home Assistant integration that visualizes your **AVM Fritz!Box mesh network** as an interactive force-directed graph — similar to the built-in Bluetooth and ZHA Zigbee visualizations.
+
+Access it directly at:
+```
+http://<your-ha>:8123/fritz-mesh
+```
+
+![Fritz!Box Mesh Visualization Screenshot](https://raw.githubusercontent.com/yourname/fritz-mesh-viz/main/screenshot.png)
+
+---
+
+## Features
+
+- **Interactive D3.js force graph** — Fritz!Box, repeaters and all connected clients
+- **Color-coded by Wi-Fi band** — 2.4 GHz · 5 GHz · 6 GHz · LAN
+- **MLO support** — multi-link devices show all active bands
+- **Speed indicators** — TX/RX throughput per device from Fritz!Box
+- **Active and inactive devices** — all known devices with connection state
+- **Band filters** — show/hide devices by frequency band
+- **Active-only filter** — hide disconnected clients
+- **Persistent zoom** — pan and zoom state is preserved across data refreshes
+- **Rich hover tooltip** — name, IP, model, firmware, category, speed per band, link to HA device dashboard
+- **Home Assistant link** — tooltip links directly to the device in HA's device registry
+- **Sidebar icon** — appears in HA navigation like any built-in panel
+- **Auto-refresh** every 60 seconds
+- **Dark and light theme** compatible (uses HA CSS variables)
+- **FRITZ!OS 8 compatible** — uses the `homeNet` data.lua API (TR-064 not required)
+
+---
+
+## Requirements
+
+| Requirement | Details |
+|---|---|
+| Home Assistant | ≥ 2024.1 |
+| FRITZ!OS | 7.x or 8.x (tested on 8.24 Beta) |
+| Fritz!Box model | Any mesh-capable model (tested on Fritz!Box 5690 Pro) |
+| Network | Home Assistant must be able to reach `http://192.168.1.1` |
+
+---
+
+## Installation
+
+### Manual
+
+1. Download the latest release ZIP
+2. Extract `fritz_mesh_viz/` into your HA config folder:
+   ```
+   config/
+   └── custom_components/
+       └── fritz_mesh_viz/
+           ├── __init__.py
+           ├── config_flow.py
+           ├── const.py
+           ├── fritz_api.py
+           ├── fritz-mesh-panel.js
+           ├── manifest.json
+           ├── strings.json
+           └── translations/
+               └── de.json
+   ```
+
+3. Copy the panel JS to your `www` folder (required for the frontend):
+   ```bash
+   mkdir -p config/www
+   cp config/custom_components/fritz_mesh_viz/fritz-mesh-panel.js config/www/fritz-mesh-panel.js
+   ```
+
+4. Restart Home Assistant
+
+5. Go to **Settings → Integrations → Add Integration** → search for **Fritz!Box Mesh Visualization**
+
+### HACS (Custom Repository)
+
+1. Open HACS → Integrations → Custom Repositories
+2. Add: `https://github.com/yourname/fritz-mesh-viz` (Category: Integration)
+3. Install, then follow steps 3–5 above
+
+---
+
+## Configuration
+
+| Field | Description | Default |
+|---|---|---|
+| IP Address | Fritz!Box IP address | `192.168.1.1` |
+| Username | Fritz!Box user (leave empty if none configured) | _(empty)_ |
+| Password | Fritz!Box web interface password | _(required)_ |
+| Update interval | Polling interval in seconds | `60` |
+
+**Username note:** If you have not configured a Fritz!Box user under *Settings → Fritz!Box Users*, leave the username field empty and enter the Fritz!Box admin password.
+
+---
+
+## Usage
+
+After setup, a **"Fritz Mesh"** entry appears in the HA sidebar. Click it or navigate directly to:
+```
+http://<your-ha>:8123/fritz-mesh
+```
+
+### Controls
+
+| Control | Action |
+|---|---|
+| **Scroll / pinch** | Zoom in/out |
+| **Drag background** | Pan |
+| **Drag node** | Reposition a device |
+| **Double-click** | Reset zoom |
+| **Hover node** | Show device details tooltip |
+| **Fit button** | Auto-fit all nodes into view |
+| **Refresh button** | Force immediate data update |
+| **Band filter chips** | Show/hide devices by frequency band |
+| **Nur aktive** | Show only currently connected devices |
+
+### Reading the graph
+
+| Visual | Meaning |
+|---|---|
+| Large blue circle | Fritz!Box (mesh master) |
+| Medium orange circle | Repeater / mesh slave |
+| Small circle | Client device |
+| Circle color | Wi-Fi band (orange=2.4, blue=5, green=6, grey=LAN) |
+| Faded circle | Inactive / disconnected device |
+| Dashed line | LAN (cable) connection |
+| Solid colored line | Wi-Fi connection (color = band) |
+| Node distance | Speed-based: faster connections = closer to router |
+
+---
+
+## How it works
+
+This integration does **not** use TR-064 SOAP (which is broken in FRITZ!OS 8 Beta for mesh endpoints). Instead it authenticates via Fritz!Box's native session login:
+
+1. `GET /login_sid.lua?version=2` — fetch PBKDF2 or MD5 challenge
+2. `POST /login_sid.lua` — compute response, receive SID
+3. `POST /data.lua` with `page=homeNet` — fetch complete mesh topology and device list
+4. Data is processed by a `DataUpdateCoordinator` and served via a HA WebSocket command to the frontend panel
+
+The frontend is a vanilla Web Component (no framework) using **D3.js v7** for the force-directed simulation.
+
+---
+
+## Troubleshooting
+
+### "Connection failed" during setup
+- Verify the IP address is reachable from HA: `ping 192.168.1.1`
+- Check username (leave empty if no Fritz!Box user is configured)
+- Check HA logs: **Settings → System → Logs** → filter `fritz_mesh_viz`
+- Fritz!Box blocks login after repeated failures — wait 5 minutes before retrying
+
+### Panel loads but graph is empty
+- Check HA logs for `fritz_mesh_viz` errors
+- Ensure the JS file was copied: `config/www/fritz-mesh-panel.js` must exist
+- Try **Settings → Integrations → Fritz!Box Mesh → Reload**
+
+### JS file not found (`/local/fritz-mesh-panel.js 404`)
+```bash
+cp /config/custom_components/fritz_mesh_viz/fritz-mesh-panel.js /config/www/fritz-mesh-panel.js
+```
+Then clear your browser cache and reload.
+
+### Offline use (no CDN)
+D3.js is loaded from `cdnjs.cloudflare.com`. For offline setups, download `d3.min.js` locally, place it in `config/www/d3.min.js` and update the CDN URL in `fritz-mesh-panel.js`.
+
+---
+
+## Known Limitations
+
+- **No RSSI data** — Fritz!Box does not expose signal strength via the `homeNet` API; node distance is based on link speed instead
+- **No MAC address** — MAC is not included in the `homeNet` response; HA device links use IP search instead
+- **FRITZ!OS 8 Beta** — AVM may change internal APIs in future releases; open an issue if something breaks after a firmware update
+- **TR-064 not used** — The `X_AVM-DE_GetMeshListPath` SOAP action is broken in FRITZ!OS 8.24 Beta
+
+---
+
+## Contributing
+
+Pull requests welcome. Please open an issue first for significant changes.
+
+When reporting bugs, include:
+- FRITZ!OS version
+- Fritz!Box model
+- Relevant HA log entries (filter: `fritz_mesh_viz`)
+
+---
+
+## License
+
+MIT © 2025
+
+---
+
+## Keywords
+
+`home-assistant` `homeassistant` `custom-integration` `hacs` `fritzbox` `fritz-box` `avm` `mesh` `wifi` `network-visualization` `d3js` `force-graph` `smart-home` `home-network` `fritzos` `mesh-network` `network-topology`
