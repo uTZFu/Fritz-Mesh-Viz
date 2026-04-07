@@ -1,4 +1,4 @@
-"""Fritz!Box Mesh API via login_sid.lua + data.lua page=homeNet (FRITZ!OS 8)."""
+"""Fritz!Box Mesh API via login_sid.lua + data.lua (FRITZ!OS 8)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,11 @@ import xml.etree.ElementTree as ET
 
 import aiohttp
 
+def _upper(v) -> str:
+    """Safely convert to uppercase string."""
+    return str(v).upper() if v is not None else ""
+
+
 _LOGGER = logging.getLogger(__name__)
 EMPTY_SID = "0000000000000000"
 
@@ -19,24 +24,19 @@ def _clean_host(host: str) -> str:
 
 
 def _md5(challenge: str, password: str) -> str:
-    raw = f"{challenge}-{password}"
-    return f"{challenge}-{hashlib.md5(raw.encode('utf-16-le')).hexdigest()}"
+    return f"{challenge}-{hashlib.md5(f'{challenge}-{password}'.encode('utf-16-le')).hexdigest()}"
 
 
 def _pbkdf2(challenge: str, password: str) -> str:
-    p  = challenge.split("$")
+    p = challenge.split("$")
     h1 = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(p[2]), int(p[1]))
     h2 = hashlib.pbkdf2_hmac("sha256", h1, bytes.fromhex(p[4]), int(p[3]))
     return f"{p[4]}${h2.hex()}"
 
 
-async def _login(
-    session: aiohttp.ClientSession, host: str, user: str, password: str
-) -> str:
+async def _login(session: aiohttp.ClientSession, host: str, user: str, password: str) -> str:
     timeout = aiohttp.ClientTimeout(total=15)
-    async with session.get(
-        f"http://{host}/login_sid.lua?version=2", timeout=timeout
-    ) as r:
+    async with session.get(f"http://{host}/login_sid.lua?version=2", timeout=timeout) as r:
         r.raise_for_status()
         root = ET.fromstring(await r.text())
 
@@ -45,11 +45,7 @@ async def _login(
     if sid and sid != EMPTY_SID:
         return sid
 
-    response = (
-        _pbkdf2(challenge, password)
-        if challenge.startswith("2$")
-        else _md5(challenge, password)
-    )
+    response = _pbkdf2(challenge, password) if challenge.startswith("2$") else _md5(challenge, password)
 
     async with session.post(
         f"http://{host}/login_sid.lua?version=2",
@@ -63,14 +59,10 @@ async def _login(
     block = (root.findtext("BlockTime") or "0").strip()
     if not sid or sid == EMPTY_SID:
         raise PermissionError(f"Login fehlgeschlagen (BlockTime={block}s)")
-
-    _LOGGER.debug("Fritz!Box Login OK (SID=%s)", sid)
     return sid
 
 
-async def _post_page(
-    session: aiohttp.ClientSession, host: str, sid: str, page: str
-) -> dict | None:
+async def _post(session: aiohttp.ClientSession, host: str, sid: str, page: str) -> dict | None:
     try:
         async with session.post(
             f"http://{host}/data.lua",
@@ -81,7 +73,18 @@ async def _post_page(
                 return None
             return json.loads(await r.text())
     except Exception as exc:
-        _LOGGER.warning("data.lua page=%s: %s", page, exc)
+        _LOGGER.debug("data.lua page=%s: %s", page, exc)
+        return None
+
+
+async def _get_json(session: aiohttp.ClientSession, url: str) -> dict | None:
+    try:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as r:
+            if r.status != 200:
+                return None
+            return json.loads(await r.text())
+    except Exception as exc:
+        _LOGGER.debug("GET %s: %s", url, exc)
         return None
 
 
@@ -90,7 +93,7 @@ async def test_connection(host: str, user: str, password: str) -> bool:
     try:
         async with aiohttp.ClientSession() as session:
             sid  = await _login(session, host, user, password)
-            resp = await _post_page(session, host, sid, "homeNet")
+            resp = await _post(session, host, sid, "homeNet")
             return resp is not None and "data" in resp
     except PermissionError as exc:
         _LOGGER.warning("Auth: %s", exc)
@@ -103,30 +106,29 @@ async def test_connection(host: str, user: str, password: str) -> bool:
 async def fetch_mesh_data(host: str, user: str, password: str) -> dict:
     host = _clean_host(host)
     async with aiohttp.ClientSession() as session:
-        sid  = await _login(session, host, user, password)
-        resp = await _post_page(session, host, sid, "homeNet")
+        sid = await _login(session, host, user, password)
 
-    if not resp:
+        # Primary data source: homeNet (active devices + topology)
+        home_resp = await _post(session, host, sid, "homeNet")
+
+        # Host list via lua: includes ALL known devices (active + inactive) with MAC
+        host_list = await _get_json(session, f"http://{host}/hostlist.lua?sid={sid}")
+
+    if not home_resp:
         _LOGGER.error("homeNet lieferte keine Daten")
         return {"nodes": [], "links": []}
 
-    return _process(resp.get("data", {}))
+    return _process(
+        home_resp.get("data", {}),
+        host_list or {},
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Datenverarbeitung – basierend auf echtem FRITZ!OS 8 homeNet-Format
-#
-# Struktur eines Geräts:
-#   UID, parent, dist, category, conn, master, children
-#   nameinfo:  {name}
-#   ipinfo:    "192.168.1.x"  ← STRING, kein Dict!
-#   stateinfo: {active, online, ...}
-#   conninfo:  {kind, speed, desc, bandinfo: [{desc, speed_tx, speed_rx, radio}]}
-#   detailinfo: {edit: {params: {dev: ...}}}
+# Speed / band helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _parse_band(desc: str) -> str:
-    """Parst Band aus Fritz!Box desc-String wie '5 GHz', '2,4 GHz', '6 GHz'."""
     d = desc.lower().replace(",", ".")
     if "6" in d and "ghz" in d: return "6"
     if "5" in d and "ghz" in d: return "5"
@@ -136,154 +138,196 @@ def _parse_band(desc: str) -> str:
 
 
 def _parse_speed(val) -> int:
-    """
-    Parst Mbit/s aus Fritz!Box Speed-Werten – robust gegen alle Formate:
-      195        → 195
-      "195 Mbit/s" → 195
-      "1 Gbit/s"   → 1000
-      "720 Mbit/s" → 720
-    """
-    if val is None:                  return 0
+    if val is None: return 0
     if isinstance(val, (int, float)): return int(val)
     s = str(val).strip().lower()
     m = re.search(r"([\d]+(?:[.,]\d+)?)", s)
     if not m: return 0
     num = float(m.group(1).replace(",", "."))
-    if "gbit" in s or "gbps" in s:
-        return int(num * 1000)
+    if "gbit" in s or "gbps" in s: return int(num * 1000)
     return int(num)
 
 
-def _extract_band_and_speed(d: dict) -> tuple[str, int, int]:
+def _extract_bands(d: dict) -> list[dict]:
     """
-    Extrahiert Band + RX/TX aus conninfo.bandinfo.
-    Gibt (band, speed_tx_mbit, speed_rx_mbit) zurück.
-    Bei mehreren Bändern (MLO) wird das schnellste gewählt.
+    Returns list of real band entries: [{band, desc, speed_tx, speed_rx}]
+
+    Fritz!OS 8 bandinfo format (from real device dump):
+      [
+        {"speed_tx":6, "radio":2, "speed":"aktiv", "speed_rx":6, "speed_merged":"1,2 Gbit/s", "desc":"5 GHz"},
+        {"speed_tx":1152, "radio":2, "speed":"1,2 Gbit/s", "skip_merged":true, "speed_rx":1361, "desc":"5 GHz"},
+        {"speed_tx":288, "radio":3, "speed":"288 Mbit/s", "speed_rx":544, "desc":"6 GHz"}
+      ]
+    Rule: if ANY entry has skip_merged=True → use only entries with skip_merged=True
+          else → use entries where speed_tx is a real number (not "aktiv" string)
     """
     conninfo = d.get("conninfo")
     if not isinstance(conninfo, dict):
         conn = str(d.get("conn") or "").lower()
         cat  = str(d.get("category") or "").lower()
         if conn == "lan" or cat == "lan":
-            return "LAN", 0, 0
-        return "unknown", 0, 0
+            return [{"band": "LAN", "desc": "LAN", "speed_tx": 0, "speed_rx": 0}]
+        return []
 
     kind = str(conninfo.get("kind") or "").lower()
     if kind == "lan":
-        speed = _parse_speed(conninfo.get("speed_tx") or conninfo.get("speed") or 0)
-        return "LAN", speed, speed
+        spd = _parse_speed(conninfo.get("speed_tx") or conninfo.get("speed") or 0)
+        return [{"band": "LAN", "desc": "LAN", "speed_tx": spd, "speed_rx": spd}]
 
-    bandinfo = conninfo.get("bandinfo") or []
+    bandinfo = conninfo.get("bandinfo")
     if not isinstance(bandinfo, list) or not bandinfo:
+        # Fallback to top-level desc
         desc = str(conninfo.get("desc") or "")
-        band = _parse_band(desc) if desc else "unknown"
-        tx   = _parse_speed(conninfo.get("speed_tx") or 0)
-        rx   = _parse_speed(conninfo.get("speed_rx") or 0)
-        return band, tx, rx
+        if not desc:
+            return []
+        return [{"band": _parse_band(desc), "desc": desc,
+                 "speed_tx": _parse_speed(conninfo.get("speed_tx") or 0),
+                 "speed_rx": _parse_speed(conninfo.get("speed_rx") or 0)}]
 
-    # Bestes Band wählen (höchster speed_tx)
-    best = max(
-        (b for b in bandinfo if isinstance(b, dict)),
-        key=lambda b: _parse_speed(b.get("speed_tx", 0)),
-        default=bandinfo[0] if bandinfo else {}
+    # Determine strategy
+    has_skip = any(
+        isinstance(b, dict) and b.get("skip_merged")
+        for b in bandinfo
     )
-    desc = str(best.get("desc") or "")
-    band = _parse_band(desc)
-    tx   = _parse_speed(best.get("speed_tx") or 0)
-    rx   = _parse_speed(best.get("speed_rx") or 0)
-    return band, tx, rx
+
+    result: list[dict] = []
+    seen_key: set[str] = set()
+
+    for b in bandinfo:
+        if not isinstance(b, dict):
+            continue
+
+        desc = str(b.get("desc") or "")
+        if not desc:
+            continue
+
+        # Skip aggregate/display entries when real ones exist
+        if has_skip and not b.get("skip_merged"):
+            continue
+
+        # Skip pseudo-entries where speed is a non-numeric string like "aktiv"
+        spd_raw = b.get("speed", "")
+        if isinstance(spd_raw, str) and spd_raw and not any(c.isdigit() for c in spd_raw):
+            continue
+
+        tx   = _parse_speed(b.get("speed_tx") or 0)
+        rx   = _parse_speed(b.get("speed_rx") or 0)
+        band = _parse_band(desc)
+        key  = f"{band}:{desc}"
+
+        if key in seen_key:
+            continue
+        seen_key.add(key)
+
+        result.append({"band": band, "desc": desc, "speed_tx": tx, "speed_rx": rx})
+
+    return result
 
 
 def _extract_ip(d: dict) -> str:
-    """ipinfo ist in FRITZ!OS 8 ein direkter String, kein Dict."""
     ip = d.get("ipinfo")
     if isinstance(ip, str):  return ip
     if isinstance(ip, dict): return ip.get("ip") or ip.get("ipv4") or ""
     return ""
 
 
-def _process(data: dict) -> dict:
-    devices_list: list[dict] = data.get("devices", [])
-    topology: dict           = data.get("topology", {})
-    root_uid: str            = topology.get("rootuid", "")
-    topo_devs: dict          = topology.get("devices", {})
+# ─────────────────────────────────────────────────────────────────────────────
+# Main processing
+# ─────────────────────────────────────────────────────────────────────────────
 
-    _LOGGER.info("homeNet: %d Geräte, root=%s", len(devices_list), root_uid)
+def _process(data: dict, host_list: dict) -> dict:
+    # Active devices from homeNet
+    active_devices: list[dict] = data.get("devices", [])
+    topology: dict             = data.get("topology", {})
+    root_uid: str              = topology.get("rootuid", "")
+    topo_devs: dict            = topology.get("devices", {})
 
-    by_uid: dict[str, dict] = {d["UID"]: d for d in devices_list if "UID" in d}
+    # All known hosts from hostlist.lua (includes inactive)
+    # hostlist.lua returns {"List": [{MACAddress, IPAddress, HostName, Active, UID?}]}
+    all_hosts: list[dict] = host_list.get("List", []) if isinstance(host_list, dict) else []
 
-    # Repeater: hat Kinder + master=True + nicht Root
+    # Build lookups from hostlist
+    mac_by_ip:   dict[str, str] = {}
+    mac_by_name: dict[str, str] = {}
+    host_by_uid: dict[str, dict] = {}
+    inactive_hosts: list[dict] = []  # hosts not in active_devices
+
+    active_uids = {d.get("UID", "") for d in active_devices}
+
+    for h in all_hosts:
+        if not isinstance(h, dict):
+            continue
+        mac  = _upper(h.get("MACAddress"))
+        ip   = h.get("IPAddress") or ""
+        name = h.get("HostName") or ""
+        uid  = h.get("UID") or ""
+        active_flag = h.get("Active", "1") == "1"
+
+        if ip   and mac: mac_by_ip[ip]     = mac
+        if name and mac: mac_by_name[name]  = mac
+        if uid:          host_by_uid[uid]   = h
+
+        # Collect inactive hosts not present in active_devices
+        if not active_flag and uid not in active_uids:
+            inactive_hosts.append(h)
+
+    # Determine which UIDs are parents (= repeaters)
+    devices_with_parent: dict[str, str] = {}
+    for uid, topo in topo_devs.items():
+        if isinstance(topo, dict):
+            parent = topo.get("parent", "")
+            if parent:
+                devices_with_parent[uid] = parent
+
+    parent_uids: set[str] = set(devices_with_parent.values())
+    parent_uids.discard("")
+    parent_uids.discard(root_uid)
+
     repeater_uids: set[str] = set()
-    for d in devices_list:
-        uid      = d.get("UID", "")
-        children = d.get("children") or []
-        is_ap    = bool(d.get("master", False))
-        cat      = str(d.get("category") or "").lower()
-        if uid != root_uid and (is_ap or "repeater" in cat) and children:
+    for d in active_devices:
+        uid = d.get("UID", "")
+        if uid == root_uid:
+            continue
+        if (bool(d.get("master")) or
+                d.get("children") or
+                uid in parent_uids or
+                "repeater" in str(d.get("category") or "").lower()):
             repeater_uids.add(uid)
 
-    nodes: list[dict] = []
-    for d in devices_list:
-        uid  = d.get("UID", "")
-        dist = int(d.get("dist") or 0)
-
-        if uid == root_uid or (dist == 0 and uid and not d.get("parent")):
-            kind = "master"
-        elif uid in repeater_uids:
-            kind = "repeater"
-        else:
-            kind = "client"
-
-        # Aktiv-Status
-        state  = d.get("stateinfo") or {}
-        if isinstance(state, dict):
-            active = bool(state.get("active", state.get("online", True)))
-        else:
-            active = True
-
-        # Name
+    def _make_node(d: dict, kind: str, active: bool) -> dict:
+        uid      = d.get("UID", "")
         nameinfo = d.get("nameinfo") or {}
-        name = (nameinfo.get("name") if isinstance(nameinfo, dict) else None) or uid
+        name     = (nameinfo.get("name") if isinstance(nameinfo, dict) else None) or uid
 
-        # IP (String in OS 8!)
-        ip = _extract_ip(d)
-
-        # MAC: nicht direkt in homeNet verfügbar – leer lassen
+        ip  = _extract_ip(d)
+        # MAC: try hostlist lookup by UID, then conninfo, then by IP
         mac = ""
+        hl  = host_by_uid.get(uid, {})
+        mac = _upper(hl.get("MACAddress"))
+        if not mac:
+            ci = d.get("conninfo") or {}
+            mac = _upper(ci.get("mac") if isinstance(ci, dict) else "")
+        if not mac and ip:
+            mac = mac_by_ip.get(ip, "")
 
-        # Modell / Firmware
-        detailinfo = d.get("detailinfo") or {}
-        model      = (detailinfo.get("model") if isinstance(detailinfo, dict) else None) or d.get("boxType") or ""
-        firmware   = ""
+        model = firmware = ""
         vi = d.get("versioninfo")
         if isinstance(vi, dict):
             firmware = vi.get("version", "")
+            model    = vi.get("model", "")
+        if not model:
+            di = d.get("detailinfo") or {}
+            model = (di.get("model") if isinstance(di, dict) else "") or d.get("boxType") or ""
 
-        # Band + Speed aus conninfo.bandinfo
-        band, tx, rx = _extract_band_and_speed(d)
+        all_bands = _extract_bands(d)
+        primary   = max(all_bands, key=lambda b: b["speed_tx"])["band"] if all_bands else (
+            "LAN" if str(d.get("conn") or "").lower() == "lan" else "unknown"
+        )
+        tx = sum(b["speed_tx"] for b in all_bands)
+        rx = sum(b["speed_rx"] for b in all_bands)
 
-        # Alle Bänder für Tooltip (bei MLO-Geräten mehrere)
-        all_bands: list[dict] = []
-        conninfo = d.get("conninfo")
-        if isinstance(conninfo, dict):
-            for bi in (conninfo.get("bandinfo") or []):
-                if isinstance(bi, dict) and bi.get("desc"):
-                    all_bands.append({
-                        "band":     _parse_band(bi["desc"]),
-                        "desc":     bi["desc"],
-                        "speed_tx": int(bi.get("speed_tx") or 0),
-                        "speed_rx": int(bi.get("speed_rx") or 0),
-                    })
-
-        # Fritz-interne Geräte-ID für Links
-        dev_id = (
-            (detailinfo.get("edit", {}) or {}).get("params", {}).get("dev")
-            if isinstance(detailinfo, dict) else None
-        ) or uid
-
-        nodes.append({
+        return {
             "id":        uid,
-            "dev_id":    dev_id,       # für HA-Link
             "name":      name,
             "model":     model,
             "firmware":  firmware,
@@ -291,44 +335,85 @@ def _process(data: dict) -> dict:
             "active":    active,
             "mac":       mac,
             "ip":        ip,
-            "band":      band,
-            "all_bands": all_bands,    # alle Bänder (MLO)
-            "rssi":      None,         # homeNet liefert kein RSSI
+            "band":      primary,
+            "all_bands": all_bands,
+            "rssi":      None,
             "tx":        tx,
             "rx":        rx,
-            "dist":      dist,
+            "dist":      int(d.get("dist") or 0),
             "category":  str(d.get("category") or ""),
             "conn":      str(d.get("conn") or ""),
-        })
+        }
 
-    # Links aus parent-Beziehungen
+    # Build active nodes
+    nodes: list[dict] = []
+    for d in active_devices:
+        uid  = d.get("UID", "")
+        kind = "master" if uid == root_uid else ("repeater" if uid in repeater_uids else "client")
+        nodes.append(_make_node(d, kind, True))
+
+    # Add inactive nodes from hostlist (type=client, active=False)
+    active_node_ids = {n["id"] for n in nodes}
+    for h in inactive_hosts:
+        uid = h.get("UID") or h.get("MACAddress") or ""
+        if not uid or uid in active_node_ids:
+            continue
+        # Build a minimal device dict from hostlist entry
+        fake = {
+            "UID":      uid,
+            "nameinfo": {"name": h.get("HostName") or uid},
+            "ipinfo":   h.get("IPAddress") or "",
+            "conn":     "wlan",
+            "category": "wlan",
+        }
+        node = _make_node(fake, "client", False)
+        # Override MAC directly from hostlist
+        node["mac"] = _upper(h.get("MACAddress"))
+        node["ip"]  = h.get("IPAddress") or ""
+        nodes.append(node)
+
+    # Build links (one per band)
+    by_uid = {d.get("UID", ""): d for d in active_devices}
     links: list[dict] = []
     seen:  set[str]   = set()
 
-    for d in devices_list:
+    for d in active_devices:
         uid    = d.get("UID", "")
-        parent = d.get("parent") or (topo_devs.get(uid) or {}).get("parent") or ""
+        parent = d.get("parent") or devices_with_parent.get(uid, "")
         if not parent or parent not in by_uid:
             continue
 
-        link_id = f"{parent}↔{uid}"
-        if link_id in seen:
+        pair_key = f"{parent}↔{uid}"
+        if pair_key in seen:
             continue
-        seen.add(link_id)
+        seen.add(pair_key)
 
-        band, tx, rx = _extract_band_and_speed(d)
+        all_bands = _extract_bands(d)
+        if not all_bands:
+            conn = str(d.get("conn") or "").lower()
+            lt   = "LAN" if conn == "lan" else "unknown"
+            all_bands = [{"band": lt, "desc": lt, "speed_tx": 0, "speed_rx": 0}]
 
-        links.append({
-            "source":           parent,
-            "target":           uid,
-            "type":             "LAN" if band == "LAN" else "WLAN",
-            "band":             band,
-            "rssi":             None,
-            "cur_data_rate_rx": rx,
-            "cur_data_rate_tx": tx,
-            "max_data_rate":    0,
-            "cur_availability": 0,
-        })
+        for i, b in enumerate(all_bands):
+            links.append({
+                "source":           parent,
+                "target":           uid,
+                "type":             "LAN" if b["band"] == "LAN" else "WLAN",
+                "band":             b["band"],
+                "desc":             b["desc"],
+                "rssi":             None,
+                "cur_data_rate_rx": b["speed_rx"],
+                "cur_data_rate_tx": b["speed_tx"],
+                "_band_index":      i,
+                "_band_total":      len(all_bands),
+            })
 
-    _LOGGER.info("Verarbeitet: %d Knoten, %d Links", len(nodes), len(links))
+    _LOGGER.info(
+        "Mesh: %d Knoten (%d aktiv, %d inaktiv, %d Repeater), %d Links",
+        len(nodes),
+        sum(1 for n in nodes if n["active"]),
+        sum(1 for n in nodes if not n["active"]),
+        sum(1 for n in nodes if n["type"] == "repeater"),
+        len(links),
+    )
     return {"nodes": nodes, "links": links}
