@@ -1,0 +1,22 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Tilslut Fritz!Box",
+        "description": "Indtast loginoplysninger til Fritz!Box webinterface.",
+        "data": {
+          "fritz_host": "Fritz!Box IP-adresse (uden http eller https)",
+          "fritz_user": "Brugernavn (tom = ingen bruger)",
+          "fritz_password": "Adgangskode",
+          "update_interval": "Opdateringsinterval (sekunder)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Forbindelse mislykkedes. Tjek IP-adresse og adgangskode."
+    },
+    "abort": {
+      "already_configured": "Fritz!Box er allerede konfigureret."
+    }
+  }
+}

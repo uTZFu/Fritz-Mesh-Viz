@@ -1,0 +1,22 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Conectare Fritz!Box",
+        "description": "Introduceți datele de autentificare pentru interfața web Fritz!Box.",
+        "data": {
+          "fritz_host": "Adresa IP Fritz!Box (fără http sau https)",
+          "fritz_user": "Nume utilizator (gol = fără utilizator)",
+          "fritz_password": "Parolă",
+          "update_interval": "Interval de actualizare (secunde)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Conectarea a eșuat. Verificați IP-ul și parola."
+    },
+    "abort": {
+      "already_configured": "Fritz!Box este deja configurat."
+    }
+  }
+}

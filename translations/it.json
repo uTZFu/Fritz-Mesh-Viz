@@ -1,0 +1,22 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connetti Fritz!Box",
+        "description": "Inserisci le credenziali per l'interfaccia web della Fritz!Box.",
+        "data": {
+          "fritz_host": "Indirizzo IP della Fritz!Box (senza http o https)",
+          "fritz_user": "Nome utente (vuoto = nessun utente configurato)",
+          "fritz_password": "Password",
+          "update_interval": "Intervallo di aggiornamento (secondi)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Connessione fallita. Controlla IP e password."
+    },
+    "abort": {
+      "already_configured": "La Fritz!Box è già configurata."
+    }
+  }
+}

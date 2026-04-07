@@ -1,0 +1,22 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Fritz!Box 연결",
+        "description": "Fritz!Box 웹 인터페이스 자격 증명을 입력하세요.",
+        "data": {
+          "fritz_host": "Fritz!Box IP 주소 (http 또는 https 제외)",
+          "fritz_user": "사용자 이름 (비워두면 없음)",
+          "fritz_password": "비밀번호",
+          "update_interval": "업데이트 간격 (초)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "연결 실패. IP 주소와 비밀번호를 확인하세요."
+    },
+    "abort": {
+      "already_configured": "Fritz!Box가 이미 설정되었습니다."
+    }
+  }
+}

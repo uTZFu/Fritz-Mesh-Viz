@@ -1,0 +1,22 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Připojit Fritz!Box",
+        "description": "Zadejte přihlašovací údaje do webového rozhraní Fritz!Box.",
+        "data": {
+          "fritz_host": "IP adresa Fritz!Box (bez http nebo https)",
+          "fritz_user": "Uživatelské jméno (prázdné = žádný uživatel)",
+          "fritz_password": "Heslo",
+          "update_interval": "Interval aktualizace (sekundy)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Připojení se nezdařilo. Zkontrolujte IP adresu a heslo."
+    },
+    "abort": {
+      "already_configured": "Fritz!Box je již nakonfigurován."
+    }
+  }
+}

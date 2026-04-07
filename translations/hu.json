@@ -1,0 +1,22 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Fritz!Box csatlakoztatása",
+        "description": "Adja meg a Fritz!Box webes felületének hitelesítési adatait.",
+        "data": {
+          "fritz_host": "Fritz!Box IP-cím (http vagy https nélkül)",
+          "fritz_user": "Felhasználónév (üres = nincs felhasználó)",
+          "fritz_password": "Jelszó",
+          "update_interval": "Frissítési intervallum (másodperc)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Sikertelen csatlakozás. Ellenőrizze az IP-címet és a jelszót."
+    },
+    "abort": {
+      "already_configured": "A Fritz!Box már konfigurálva van."
+    }
+  }
+}

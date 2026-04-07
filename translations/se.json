@@ -1,0 +1,22 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Anslut Fritz!Box",
+        "description": "Ange inloggningsuppgifter för Fritz!Box webbgränssnitt.",
+        "data": {
+          "fritz_host": "Fritz!Box IP-adress (utan http eller https)",
+          "fritz_user": "Användarnamn (tomt = ingen användare konfigurerad)",
+          "fritz_password": "Lösenord",
+          "update_interval": "Uppdateringsintervall (sekunder)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Anslutning misslyckades. Kontrollera IP-adress och lösenord."
+    },
+    "abort": {
+      "already_configured": "Fritz!Box är redan konfigurerad."
+    }
+  }
+}

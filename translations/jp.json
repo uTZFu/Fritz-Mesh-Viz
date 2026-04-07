@@ -1,0 +1,22 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Fritz!Boxに接続",
+        "description": "Fritz!BoxのWebインターフェースの認証情報を入力してください。",
+        "data": {
+          "fritz_host": "Fritz!BoxのIPアドレス（http/httpsなし）",
+          "fritz_user": "ユーザー名（空欄＝未設定）",
+          "fritz_password": "パスワード",
+          "update_interval": "更新間隔（秒）"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "接続に失敗しました。IPアドレスとパスワードを確認してください。"
+    },
+    "abort": {
+      "already_configured": "Fritz!Boxはすでに設定されています。"
+    }
+  }
+}

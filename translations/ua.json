@@ -1,0 +1,22 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Підключення до Fritz!Box",
+        "description": "Введіть облікові дані для веб-інтерфейсу Fritz!Box.",
+        "data": {
+          "fritz_host": "IP-адреса Fritz!Box (без http або https)",
+          "fritz_user": "Ім'я користувача (порожньо = без користувача)",
+          "fritz_password": "Пароль",
+          "update_interval": "Інтервал оновлення (секунди)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Не вдалося підключитися. Перевірте IP та пароль."
+    },
+    "abort": {
+      "already_configured": "Fritz!Box вже налаштовано."
+    }
+  }
+}

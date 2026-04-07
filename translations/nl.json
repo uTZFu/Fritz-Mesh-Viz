@@ -1,0 +1,22 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Fritz!Box verbinden",
+        "description": "Voer de gegevens voor de Fritz!Box webinterface in.",
+        "data": {
+          "fritz_host": "IP-adres van de Fritz!Box (zonder http of https)",
+          "fritz_user": "Gebruikersnaam (leeg = geen gebruiker ingesteld)",
+          "fritz_password": "Wachtwoord",
+          "update_interval": "Update-interval (seconden)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Verbinding mislukt. Controleer IP-adres en wachtwoord."
+    },
+    "abort": {
+      "already_configured": "Fritz!Box is al geconfigureerd."
+    }
+  }
+}

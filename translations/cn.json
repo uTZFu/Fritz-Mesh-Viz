@@ -1,0 +1,22 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "连接 Fritz!Box",
+        "description": "输入 Fritz!Box Web 界面的凭据。",
+        "data": {
+          "fritz_host": "Fritz!Box IP 地址（不含 http 或 https）",
+          "fritz_user": "用户名（留空 = 未设置用户）",
+          "fritz_password": "密码",
+          "update_interval": "更新间隔（秒）"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "连接失败。请检查 IP 地址和密码。"
+    },
+    "abort": {
+      "already_configured": "Fritz!Box 已配置。"
+    }
+  }
+}

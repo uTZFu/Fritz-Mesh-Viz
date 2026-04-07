@@ -1,0 +1,22 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Σύνδεση Fritz!Box",
+        "description": "Εισάγετε τα στοιχεία σύνδεσης για το web interface του Fritz!Box.",
+        "data": {
+          "fritz_host": "Διεύθυνση IP Fritz!Box (χωρίς http ή https)",
+          "fritz_user": "Όνομα χρήστη (κενό = χωρίς χρήστη)",
+          "fritz_password": "Κωδικός πρόσβασης",
+          "update_interval": "Διάστημα ενημέρωσης (δευτερόλεπτα)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Αποτυχία σύνδεσης. Ελέγξτε IP και κωδικό."
+    },
+    "abort": {
+      "already_configured": "Το Fritz!Box είναι ήδη ρυθμισμένο."
+    }
+  }
+}
