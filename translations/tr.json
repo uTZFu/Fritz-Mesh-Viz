@@ -2,21 +2,21 @@
   "config": {
     "step": {
       "user": {
-        "title": "Fritz!Box verbinden",
-        "description": "Zugangsdaten für die Fritz!Box Web-Oberfläche eingeben.",
+        "title": "Fritz!Box bağlan",
+        "description": "Fritz!Box web arayüzü için kimlik bilgilerini girin.",
         "data": {
-          "fritz_host": "IP-Adresse der Fritz!Box",
-          "fritz_user": "Benutzername (leer = kein Benutzer angelegt)",
-          "fritz_password": "Kennwort",
-          "update_interval": "Aktualisierungsintervall (Sekunden)"
+          "fritz_host": "Fritz!Box IP adresi (http veya https olmadan)",
+          "fritz_user": "Kullanıcı adı (boş = kullanıcı yok)",
+          "fritz_password": "Şifre",
+          "update_interval": "Güncelleme aralığı (saniye)"
         }
       }
     },
     "error": {
-      "cannot_connect": "Verbindung fehlgeschlagen. IP-Adresse und Kennwort prüfen."
+      "cannot_connect": "Bağlantı başarısız. IP ve şifreyi kontrol edin."
     },
     "abort": {
-      "already_configured": "Fritz!Box ist bereits eingerichtet."
+      "already_configured": "Fritz!Box zaten yapılandırılmış."
     }
   }
 }

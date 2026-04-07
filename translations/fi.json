@@ -2,21 +2,21 @@
   "config": {
     "step": {
       "user": {
-        "title": "Fritz!Box verbinden",
-        "description": "Zugangsdaten für die Fritz!Box Web-Oberfläche eingeben.",
+        "title": "Yhdistä Fritz!Box",
+        "description": "Syötä Fritz!Boxin verkkokäyttöliittymän tunnukset.",
         "data": {
-          "fritz_host": "IP-Adresse der Fritz!Box",
-          "fritz_user": "Benutzername (leer = kein Benutzer angelegt)",
-          "fritz_password": "Kennwort",
-          "update_interval": "Aktualisierungsintervall (Sekunden)"
+          "fritz_host": "Fritz!Boxin IP-osoite (ilman http tai https)",
+          "fritz_user": "Käyttäjänimi (tyhjä = ei käyttäjää)",
+          "fritz_password": "Salasana",
+          "update_interval": "Päivitysväli (sekuntia)"
         }
       }
     },
     "error": {
-      "cannot_connect": "Verbindung fehlgeschlagen. IP-Adresse und Kennwort prüfen."
+      "cannot_connect": "Yhteys epäonnistui. Tarkista IP-osoite ja salasana."
     },
     "abort": {
-      "already_configured": "Fritz!Box ist bereits eingerichtet."
+      "already_configured": "Fritz!Box on jo määritetty."
     }
   }
 }

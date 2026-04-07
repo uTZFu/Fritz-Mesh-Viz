@@ -2,21 +2,21 @@
   "config": {
     "step": {
       "user": {
-        "title": "Fritz!Box verbinden",
-        "description": "Zugangsdaten für die Fritz!Box Web-Oberfläche eingeben.",
+        "title": "Подключение к Fritz!Box",
+        "description": "Введите данные для входа в веб-интерфейс Fritz!Box.",
         "data": {
-          "fritz_host": "IP-Adresse der Fritz!Box",
-          "fritz_user": "Benutzername (leer = kein Benutzer angelegt)",
-          "fritz_password": "Kennwort",
-          "update_interval": "Aktualisierungsintervall (Sekunden)"
+          "fritz_host": "IP-адрес Fritz!Box (без http или https)",
+          "fritz_user": "Имя пользователя (пусто = пользователь не задан)",
+          "fritz_password": "Пароль",
+          "update_interval": "Интервал обновления (секунды)"
         }
       }
     },
     "error": {
-      "cannot_connect": "Verbindung fehlgeschlagen. IP-Adresse und Kennwort prüfen."
+      "cannot_connect": "Не удалось подключиться. Проверьте IP-адрес и пароль."
     },
     "abort": {
-      "already_configured": "Fritz!Box ist bereits eingerichtet."
+      "already_configured": "Fritz!Box уже настроен."
     }
   }
 }

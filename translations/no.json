@@ -2,21 +2,21 @@
   "config": {
     "step": {
       "user": {
-        "title": "Fritz!Box verbinden",
-        "description": "Zugangsdaten für die Fritz!Box Web-Oberfläche eingeben.",
+        "title": "Koble til Fritz!Box",
+        "description": "Skriv inn legitimasjon for Fritz!Box webgrensesnitt.",
         "data": {
-          "fritz_host": "IP-Adresse der Fritz!Box",
-          "fritz_user": "Benutzername (leer = kein Benutzer angelegt)",
-          "fritz_password": "Kennwort",
-          "update_interval": "Aktualisierungsintervall (Sekunden)"
+          "fritz_host": "Fritz!Box IP-adresse (uten http eller https)",
+          "fritz_user": "Brukernavn (tom = ingen bruker konfigurert)",
+          "fritz_password": "Passord",
+          "update_interval": "Oppdateringsintervall (sekunder)"
         }
       }
     },
     "error": {
-      "cannot_connect": "Verbindung fehlgeschlagen. IP-Adresse und Kennwort prüfen."
+      "cannot_connect": "Tilkobling mislyktes. Sjekk IP-adresse og passord."
     },
     "abort": {
-      "already_configured": "Fritz!Box ist bereits eingerichtet."
+      "already_configured": "Fritz!Box er allerede konfigurert."
     }
   }
 }

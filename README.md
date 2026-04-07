@@ -5,14 +5,14 @@
 [![FRITZ!OS](https://img.shields.io/badge/FRITZ!OS-8.x-red.svg)](https://avm.de)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A custom Home Assistant integration that visualizes your **AVM Fritz!Box mesh network** as an interactive force-directed graph — similar to the built-in Bluetooth and ZHA Zigbee visualizations.
+A custom Home Assistant integration that visualizes your **AVM Fritz!Box mesh network** as an interactive force-directed graph — similar to the built-in Bluetooth and ZHA Zigbee visualizations. This is my first ever Home Assistant Custom Component and also my first ever contribution using Github. Also, I am no developer, so a lot of "vibe coding" was used to get there. Since I thought it might be helpfull for some of you, please dont be to harsh on me, if things do not work out as you expected.  
 
 Access it directly at:
 ```
 http://<your-ha>:8123/fritz-mesh
 ```
 
-![Fritz!Box Mesh Visualization Screenshot](https://raw.githubusercontent.com/yourname/fritz-mesh-viz/main/screenshot.png)
+![Fritz!Box Mesh Visualization Screenshot](https://raw.githubusercontent.com/uTZFu/fritz-mesh-viz/main/screenshot.png)
 
 ---
 
@@ -80,7 +80,7 @@ http://<your-ha>:8123/fritz-mesh
 ### HACS (Custom Repository)
 
 1. Open HACS → Integrations → Custom Repositories
-2. Add: `https://github.com/yourname/fritz-mesh-viz` (Category: Integration)
+2. Add: `https://github.com/uTZFu/fritz-mesh-viz` (Category: Integration)
 3. Install, then follow steps 3–5 above
 
 ---
