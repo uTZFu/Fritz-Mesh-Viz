@@ -42,7 +42,7 @@ http://<your-ha>:8123/fritz-mesh
 | Home Assistant | ≥ 2024.1 |
 | FRITZ!OS | 7.x or 8.x (tested on 8.24 Beta) |
 | Fritz!Box model | Any mesh-capable model (tested on Fritz!Box 5690 Pro) |
-| Network | Home Assistant must be able to reach `http://192.168.1.1` |
+| Network | Home Assistant must be able to reach `http://192.168.178.1` |
 
 ---
 
@@ -89,7 +89,7 @@ http://<your-ha>:8123/fritz-mesh
 
 | Field | Description | Default |
 |---|---|---|
-| IP Address | Fritz!Box IP address | `192.168.1.1` |
+| IP Address | Fritz!Box IP address | `192.168.178.1` |
 | Username | Fritz!Box user (leave empty if none configured) | _(empty)_ |
 | Password | Fritz!Box web interface password | _(required)_ |
 | Update interval | Polling interval in seconds | `60` |
@@ -150,7 +150,7 @@ The frontend is a vanilla Web Component (no framework) using **D3.js v7** for th
 ## Troubleshooting
 
 ### "Connection failed" during setup
-- Verify the IP address is reachable from HA: `ping 192.168.1.1`
+- Verify the IP address is reachable from HA: `ping 192.168.178.1`
 - Check username (leave empty if no Fritz!Box user is configured)
 - Check HA logs: **Settings → System → Logs** → filter `fritz_mesh_viz`
 - Fritz!Box blocks login after repeated failures — wait 5 minutes before retrying

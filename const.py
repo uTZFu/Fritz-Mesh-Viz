@@ -7,7 +7,7 @@ CONF_FRITZ_USER     = "fritz_user"
 CONF_FRITZ_PASSWORD = "fritz_password"
 CONF_UPDATE_INTERVAL = "update_interval"
 
-DEFAULT_HOST            = "192.168.1.1"
+DEFAULT_HOST            = "192.168.178.1"
 DEFAULT_UPDATE_INTERVAL = 60  # Sekunden
 
 PANEL_URL    = "fritz-mesh"
