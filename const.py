@@ -13,4 +13,4 @@ DEFAULT_UPDATE_INTERVAL = 60  # Sekunden
 PANEL_URL    = "fritz-mesh"
 PANEL_TITLE  = "Fritz Mesh"
 PANEL_ICON   = "mdi:wifi-star"
-PANEL_JS_URL = "/local/fritz-mesh-panel.js?v=7"
+PANEL_JS_URL = "/local/fritz-mesh-panel.js?v=13"
