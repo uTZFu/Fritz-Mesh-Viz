@@ -11,9 +11,7 @@ Access it directly at:
 ```
 http://<your-ha>:8123/fritz-mesh
 ```
-
-![Fritz!Box Mesh Visualization Screenshot](https://raw.githubusercontent.com/uTZFu/fritz-mesh-viz/main/screenshot.png)
-
+![Screenshot](screenshot.png)
 ---
 
 ## Features
