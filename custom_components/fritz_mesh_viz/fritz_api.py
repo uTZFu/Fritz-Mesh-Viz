@@ -10,6 +10,7 @@ import xml.etree.ElementTree as ET
 
 import aiohttp
 
+
 def _upper(v) -> str:
     """Safely convert to uppercase string."""
     return str(v).upper() if v is not None else ""
@@ -19,8 +20,11 @@ _LOGGER = logging.getLogger(__name__)
 EMPTY_SID = "0000000000000000"
 
 
-def _clean_host(host: str) -> str:
-    return re.sub(r"^https?://", "", host).strip().strip("/")
+def clean_host(host: str) -> str:
+    return re.sub(r"^https?://", "", host.strip()).strip().strip("/")
+
+
+_clean_host = clean_host  # Rückwärtskompatibilität
 
 
 def _md5(challenge: str, password: str) -> str:
@@ -88,40 +92,60 @@ async def _get_json(session: aiohttp.ClientSession, url: str) -> dict | None:
         return None
 
 
-async def test_connection(host: str, user: str, password: str) -> bool:
-    host = _clean_host(host)
-    try:
-        async with aiohttp.ClientSession() as session:
-            sid  = await _login(session, host, user, password)
-            resp = await _post(session, host, sid, "homeNet")
+class FritzMeshClient:
+    """Hält die Session-ID zwischen den Abfragen vor.
+
+    Bisher wurde bei jeder Aktualisierung (alle 60 s) neu eingeloggt – das
+    erzeugt in der Fritz!Box einen Ereignis-Eintrag pro Minute und kann nach
+    Fehlversuchen die Login-Sperre auslösen. Jetzt wird die SID wiederverwendet
+    und nur bei Ablauf neu angemeldet.
+    """
+
+    def __init__(self, hass, host: str, user: str, password: str) -> None:
+        from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+        self._session = async_get_clientsession(hass)
+        self.host = clean_host(host)
+        self._user = user
+        self._password = password
+        self._sid: str | None = None
+
+    async def _ensure_sid(self, force: bool = False) -> str:
+        if force or not self._sid:
+            self._sid = await _login(self._session, self.host, self._user, self._password)
+        return self._sid
+
+    async def _home_net(self) -> dict | None:
+        sid = await self._ensure_sid()
+        resp = await _post(self._session, self.host, sid, "homeNet")
+        if resp is None or "data" not in resp:
+            # SID vermutlich abgelaufen → einmal neu anmelden
+            sid = await self._ensure_sid(force=True)
+            resp = await _post(self._session, self.host, sid, "homeNet")
+        return resp
+
+    async def test_connection(self) -> bool:
+        try:
+            resp = await self._home_net()
             return resp is not None and "data" in resp
-    except PermissionError as exc:
-        _LOGGER.warning("Auth: %s", exc)
-        return False
-    except Exception as exc:
-        _LOGGER.warning("test_connection: %s", exc)
-        return False
+        except PermissionError as exc:
+            _LOGGER.warning("Auth: %s", exc)
+            return False
+        except Exception as exc:
+            _LOGGER.warning("test_connection: %s", exc)
+            return False
 
+    async def fetch_mesh_data(self) -> dict:
+        home_resp = await self._home_net()
+        if not home_resp or "data" not in home_resp:
+            raise RuntimeError("homeNet lieferte keine Daten")
 
-async def fetch_mesh_data(host: str, user: str, password: str) -> dict:
-    host = _clean_host(host)
-    async with aiohttp.ClientSession() as session:
-        sid = await _login(session, host, user, password)
+        # Host-Liste: enthält auch inaktive Geräte (optional, Fehler sind unkritisch)
+        host_list = await _get_json(
+            self._session, f"http://{self.host}/hostlist.lua?sid={self._sid}"
+        )
 
-        # Primary data source: homeNet (active devices + topology)
-        home_resp = await _post(session, host, sid, "homeNet")
-
-        # Host list via lua: includes ALL known devices (active + inactive) with MAC
-        host_list = await _get_json(session, f"http://{host}/hostlist.lua?sid={sid}")
-
-    if not home_resp:
-        _LOGGER.error("homeNet lieferte keine Daten")
-        return {"nodes": [], "links": []}
-
-    return _process(
-        home_resp.get("data", {}),
-        host_list or {},
-    )
+        return _process(home_resp.get("data") or {}, host_list or {})
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -261,7 +285,7 @@ def _process(data: dict, host_list: dict) -> dict:
         ip   = h.get("IPAddress") or ""
         name = h.get("HostName") or ""
         uid  = h.get("UID") or ""
-        active_flag = h.get("Active", "1") == "1"
+        active_flag = str(h.get("Active", "1")).strip().lower() in ("1", "true", "yes")
 
         if ip   and mac: mac_by_ip[ip]     = mac
         if name and mac: mac_by_name[name]  = mac
