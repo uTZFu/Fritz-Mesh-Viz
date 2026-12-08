@@ -1,7 +1,7 @@
 # Fritz!Box Mesh Visualization for Home Assistant
 
 [![HACS Custom Repository](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
-[![Home Assistant](https://img.shields.io/badge/Home%20Assistant-2024.1%2B-blue.svg)](https://www.home-assistant.io/)
+[![Home Assistant](https://img.shields.io/badge/Home%20Assistant-2024.11%2B-blue.svg)](https://www.home-assistant.io/)
 [![FRITZ!OS](https://img.shields.io/badge/FRITZ!OS-8.x-red.svg)](https://avm.de)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -37,7 +37,7 @@ http://<your-ha>:8123/fritz-mesh
 
 | Requirement | Details |
 |---|---|
-| Home Assistant | ≥ 2024.1 |
+| Home Assistant | ≥ 2024.11 |
 | FRITZ!OS | 7.x or 8.x (tested on 8.24 Beta) |
 | Fritz!Box model | Any mesh-capable model (tested on Fritz!Box 5690 Pro) |
 | Network | Home Assistant must be able to reach `http://192.168.178.1` |
@@ -46,10 +46,18 @@ http://<your-ha>:8123/fritz-mesh
 
 ## Installation
 
+### HACS (Custom Repository) — recommended
+
+1. Open HACS → ⋮ → **Custom repositories**
+2. Add `https://github.com/uTZFu/Fritz-Mesh-Viz` (Type: **Integration**)
+3. Install **Fritz!Box Mesh Visualization**
+4. Restart Home Assistant
+5. Go to **Settings → Devices & Services → Add Integration** → search for **Fritz!Box Mesh Visualization**
+
 ### Manual
 
-1. Download the latest release ZIP
-2. Extract `fritz_mesh_viz/` into your HA config folder:
+1. Download the repository (or the latest release ZIP)
+2. Copy the folder `custom_components/fritz_mesh_viz/` into your HA config folder:
    ```
    config/
    └── custom_components/
@@ -62,24 +70,12 @@ http://<your-ha>:8123/fritz-mesh
            ├── manifest.json
            ├── strings.json
            └── translations/
-               └── de.json
    ```
+3. Restart Home Assistant
+4. Go to **Settings → Devices & Services → Add Integration** → search for **Fritz!Box Mesh Visualization**
 
-3. Copy the panel JS to your `www` folder (required for the frontend):
-   ```bash
-   mkdir -p config/www
-   cp config/custom_components/fritz_mesh_viz/fritz-mesh-panel.js config/www/fritz-mesh-panel.js
-   ```
-
-4. Restart Home Assistant
-
-5. Go to **Settings → Integrations → Add Integration** → search for **Fritz!Box Mesh Visualization**
-
-### HACS (Custom Repository)
-
-1. Open HACS → Integrations → Custom Repositories
-2. Add: `https://github.com/uTZFu/fritz-mesh-viz` (Category: Integration)
-3. Install, then follow steps 3–5 above
+> **Upgrading from 1.0.x:** the panel JavaScript is now served directly from the integration folder.
+> Copying `fritz-mesh-panel.js` to `config/www/` is no longer needed — you can delete the old `config/www/fritz-mesh-panel.js`.
 
 ---
 
@@ -155,17 +151,14 @@ The frontend is a vanilla Web Component (no framework) using **D3.js v7** for th
 
 ### Panel loads but graph is empty
 - Check HA logs for `fritz_mesh_viz` errors
-- Ensure the JS file was copied: `config/www/fritz-mesh-panel.js` must exist
-- Try **Settings → Integrations → Fritz!Box Mesh → Reload**
+- Try **Settings → Devices & Services → Fritz!Box Mesh Visualization → Reload**
 
-### JS file not found (`/local/fritz-mesh-panel.js 404`)
-```bash
-cp /config/custom_components/fritz_mesh_viz/fritz-mesh-panel.js /config/www/fritz-mesh-panel.js
-```
-Then clear your browser cache and reload.
+### Panel stays blank / JS file not found
+- Make sure the integration folder is at `config/custom_components/fritz_mesh_viz/` (not directly in `custom_components/`)
+- Restart Home Assistant, then clear your browser cache and reload
 
 ### Offline use (no CDN)
-D3.js is loaded from `cdnjs.cloudflare.com`. For offline setups, download `d3.min.js` locally, place it in `config/www/d3.min.js` and update the CDN URL in `fritz-mesh-panel.js`.
+D3.js is loaded from `cdnjs.cloudflare.com`. For offline setups, download `d3.min.js` locally, place it in `config/www/d3.min.js` and change the D3 URL in `fritz-mesh-panel.js` to `/local/d3.min.js`.
 
 ---
 

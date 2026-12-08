@@ -64,10 +64,16 @@ class FritzMeshPanel extends HTMLElement {
     if (!this._ready) { this._ready = true; this._boot(); }
   }
   connectedCallback() {
-    if (this._hass && !this._ready) { this._ready = true; this._boot(); }
+    if (this._hass && !this._ready) { this._ready = true; this._boot(); return; }
+    // HA hängt das Panel beim Zurücknavigieren wieder ein → Auto-Refresh neu starten
+    if (this._ready && !this._timer && this._svg) {
+      this._fetch();
+      this._timer = setInterval(() => this._fetch(), 60000);
+    }
   }
   disconnectedCallback() {
     clearInterval(this._timer);
+    this._timer = null;
     if (this._sim) this._sim.stop();
   }
 
@@ -478,4 +484,7 @@ class FritzMeshPanel extends HTMLElement {
 </div>`;}
 }
 
-customElements.define("fritz-mesh-visualization", FritzMeshPanel);
+// Guard: bei erneutem Laden (z.B. nach Update/Reload) nicht doppelt registrieren
+if (!customElements.get("fritz-mesh-visualization")) {
+  customElements.define("fritz-mesh-visualization", FritzMeshPanel);
+}

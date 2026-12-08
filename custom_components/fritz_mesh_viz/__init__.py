@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import logging
-import os
 from datetime import timedelta
+from pathlib import Path
 
 import voluptuous as vol
 
-from homeassistant.components import websocket_api
+from homeassistant.components import frontend, panel_custom, websocket_api
+from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import (
@@ -21,38 +23,53 @@ from .const import (
     DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
     PANEL_ICON,
+    PANEL_JS_FILE,
     PANEL_JS_URL,
+    PANEL_STATIC_URL,
     PANEL_TITLE,
     PANEL_URL,
 )
-from .fritz_api import fetch_mesh_data
+from .fritz_api import FritzMeshClient
 
 _LOGGER = logging.getLogger(__name__)
 
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+_STATIC_REGISTERED = f"{DOMAIN}_static_registered"
+
+
+async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+    """Einmalige Einrichtung: WebSocket-Command und statischer Pfad für das Panel."""
+    websocket_api.async_register_command(hass, ws_get_mesh_data)
+
+    if not hass.data.get(_STATIC_REGISTERED):
+        js_path = Path(__file__).parent / PANEL_JS_FILE
+        await hass.http.async_register_static_paths(
+            [StaticPathConfig(f"{PANEL_STATIC_URL}/{PANEL_JS_FILE}", str(js_path), False)]
+        )
+        hass.data[_STATIC_REGISTERED] = True
+    return True
+
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    host     = entry.data[CONF_FRITZ_HOST]
-    user     = entry.data.get(CONF_FRITZ_USER, "")
-    password = entry.data[CONF_FRITZ_PASSWORD]
+    client = FritzMeshClient(
+        hass,
+        entry.data[CONF_FRITZ_HOST],
+        entry.data.get(CONF_FRITZ_USER, ""),
+        entry.data[CONF_FRITZ_PASSWORD],
+    )
     interval = entry.data.get(CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL)
-
-    # Prüfe ob JS-Datei vorhanden ist
-    www_path = hass.config.path("www", "fritz-mesh-panel.js")
-    if not os.path.exists(www_path):
-        _LOGGER.error(
-            "JS-Datei fehlt! Bitte kopieren: "
-            "custom_components/fritz_mesh_viz/fritz-mesh-panel.js → www/fritz-mesh-panel.js"
-        )
 
     async def _fetch() -> dict:
         try:
-            return await fetch_mesh_data(host, user, password)
+            return await client.fetch_mesh_data()
         except Exception as exc:
             raise UpdateFailed(str(exc)) from exc
 
     coordinator = DataUpdateCoordinator(
         hass,
         _LOGGER,
+        config_entry=entry,
         name=DOMAIN,
         update_method=_fetch,
         update_interval=timedelta(seconds=interval),
@@ -61,23 +78,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await coordinator.async_config_entry_first_refresh()
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
 
-    # WebSocket-Command registrieren
-    try:
-        websocket_api.async_register_command(hass, ws_get_mesh_data)
-    except Exception:
-        pass  # Bereits registriert bei Reload – kein Problem
+    # Falls noch ein Panel von einem früheren Lauf existiert, zuerst entfernen
+    frontend.async_remove_panel(hass, PANEL_URL, warn_if_unknown=False)
 
-    # Panel registrieren
-    from homeassistant.components.panel_custom import async_register_panel
-    from homeassistant.components.frontend import async_remove_panel
-
-    # Altes Panel entfernen falls vorhanden (z.B. nach Reload)
-    try:
-        async_remove_panel(hass, PANEL_URL)
-    except (KeyError, ValueError):
-        pass  # War nicht registriert
-
-    await async_register_panel(
+    await panel_custom.async_register_panel(
         hass,
         webcomponent_name="fritz-mesh-visualization",
         sidebar_title=PANEL_TITLE,
@@ -88,17 +92,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         js_url=PANEL_JS_URL,
     )
 
-    _LOGGER.info("Fritz Mesh Panel bereit unter /%s (JS: %s)", PANEL_URL, PANEL_JS_URL)
+    _LOGGER.info("Fritz Mesh Panel bereit unter /%s", PANEL_URL)
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    from homeassistant.components.frontend import async_remove_panel
-    try:
-        async_remove_panel(hass, PANEL_URL)
-    except (KeyError, ValueError):
-        pass
-    hass.data[DOMAIN].pop(entry.entry_id, None)
+    frontend.async_remove_panel(hass, PANEL_URL, warn_if_unknown=False)
+    hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
     return True
 
 

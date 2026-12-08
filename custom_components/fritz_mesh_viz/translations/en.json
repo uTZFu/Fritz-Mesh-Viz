@@ -1,0 +1,22 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect Fritz!Box",
+        "description": "Enter credentials for the Fritz!Box web interface.",
+        "data": {
+          "fritz_host": "Fritz!Box IP address (without http or https)",
+          "fritz_user": "Username (leave empty = no user configured)",
+          "fritz_password": "Password",
+          "update_interval": "Update interval (seconds)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Connection failed. Check IP address and password."
+    },
+    "abort": {
+      "already_configured": "Fritz!Box is already configured."
+    }
+  }
+}
