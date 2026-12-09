@@ -79,6 +79,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Kein first_refresh: Ist die Fritz!Box gerade nicht erreichbar, sollen
     # Zigbee/Bluetooth/Matter trotzdem angezeigt werden.
     await coordinator.async_refresh()
+    coordinator.client = client  # für die Diagnose
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
 
     # Falls noch ein Panel von einem früheren Lauf existiert, zuerst entfernen

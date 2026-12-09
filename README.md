@@ -150,6 +150,13 @@ The frontend is a vanilla Web Component (no framework) using **D3.js v7** for th
 - Check HA logs for `fritz_mesh_viz` errors
 - Try **Settings → Devices & Services → Fritz!Box Mesh Visualization → Reload**
 
+### Devices missing (Wi-Fi, Matter, Thread, …)
+1. Look at the **footer of the panel**: every source shows `n devices` or an error text.
+2. Download the diagnostics: **Settings → Devices & Services → Fritz!Box Mesh Visualization → ⋮ → Download diagnostics**.
+   The file contains only the *structure* of the Fritz!Box answer and the source status — no names, IPs or MAC addresses — and helps to adapt the parser to your FRITZ!OS version.
+3. Check the log (`custom_components.fritz_mesh_viz`) for lines starting with `Fritz!Box lieferte kaum Geräte` or `data.lua`.
+4. If the Fritz!Box returns no clients, devices of the **AVM FRITZ!Box Tools** integration (`device_tracker`) are shown as a fallback (connection type unknown).
+
 ### Panel stays blank / JS file not found
 - Make sure the integration folder is at `config/custom_components/fritz_mesh_viz/` (not directly in `custom_components/`)
 - Restart Home Assistant, then clear your browser cache and reload
