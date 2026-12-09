@@ -16,20 +16,16 @@ http://<your-ha>:8123/fritz-mesh
 
 ## Features
 
-- **Interactive D3.js force graph** — Fritz!Box, repeaters and all connected clients
-- **Color-coded by Wi-Fi band** — 2.4 GHz · 5 GHz · 6 GHz · LAN
-- **MLO support** — multi-link devices show all active bands
-- **Speed indicators** — TX/RX throughput per device from Fritz!Box
-- **Active and inactive devices** — all known devices with connection state
-- **Band filters** — show/hide devices by frequency band
-- **Active-only filter** — hide disconnected clients
-- **Persistent zoom** — pan and zoom state is preserved across data refreshes
-- **Rich hover tooltip** — name, IP, model, firmware, category, speed per band, link to HA device dashboard
-- **Home Assistant link** — tooltip links directly to the device in HA's device registry
-- **Sidebar icon** — appears in HA navigation like any built-in panel
-- **Auto-refresh** every 60 seconds
-- **Dark and light theme** compatible (uses HA CSS variables)
-- **FRITZ!OS 8 compatible** — uses the `homeNet` data.lua API (TR-064 not required)
+**One view for all your networks (v2.0):**
+- **Fritz!Box mesh** — Fritz!Box, repeaters and clients, color-coded by band (2.4 / 5 / 6 GHz / LAN), MLO multi-band links, TX/RX speeds, inactive devices
+- **Zigbee (ZHA)** — coordinator, routers, end devices, neighbor links with LQI
+- **Bluetooth** — local adapters and ESPHome Bluetooth proxies as scanners, known BLE devices linked to the scanner that sees them (unknown BLE devices optional)
+- **Matter / Thread** — Matter nodes over Wi-Fi/Ethernet/Thread, Thread routers and neighbor links
+- **Devices in several networks are merged into one node** (e.g. an ESPHome Bluetooth proxy on Wi-Fi) and shown with a multi-color ring
+- Filter chips per network, "active only", search, filters are remembered
+- Hover tooltip with area, manufacturer, model, IP/MAC/IEEE, LQI/RSSI; click opens the device in Home Assistant
+- Each source is optional: if one fails, the others are still shown (status in the footer)
+- D3.js is bundled — works without internet; dark/light theme and mobile layout
 
 ---
 
@@ -66,7 +62,8 @@ http://<your-ha>:8123/fritz-mesh
            ├── config_flow.py
            ├── const.py
            ├── fritz_api.py
-           ├── fritz-mesh-panel.js
+           ├── graph.py
+           ├── frontend/
            ├── manifest.json
            ├── strings.json
            └── translations/
