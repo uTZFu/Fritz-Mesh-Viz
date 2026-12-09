@@ -11,7 +11,7 @@ var KEYS = {
   "2.4":     { color: "#ff9800", label: "2,4 GHz" },
   "5":       { color: "#2196f3", label: "5 GHz" },
   "6":       { color: "#9c27b0", label: "6 GHz" },
-  "unknown": { color: "#9e9e9e", label: "WLAN ?" },
+  "unknown": { color: "#9e9e9e", label: "Verbindung ?" },
   "LAN":     { color: "#78909c", label: "LAN" },
   "zigbee":  { color: "#e53935", label: "Zigbee" },
   "ble":     { color: "#00acc1", label: "Bluetooth" },
@@ -132,13 +132,23 @@ class FritzMeshPanel extends HTMLElement {
   connectedCallback() {
     if (this._hass && !this._ready) { this._ready = true; this._boot(); return; }
     if (this._ready && !this._timer && this._svg) {
+      if (this._onResize) window.addEventListener("resize", this._onResize);
+      this._resize();
       this._fetch();
       this._timer = setInterval(() => this._fetch(), 60000);
     }
   }
   disconnectedCallback() {
+    if (this._onResize) window.removeEventListener("resize", this._onResize);
     clearInterval(this._timer); this._timer = null;
     if (this._sim) this._sim.stop();
+  }
+
+  // HA gibt Custom-Panels keine feste Höhe → height:100% ergab nur ~150px.
+  _resize() {
+    var top = this.getBoundingClientRect().top;
+    var h = Math.max(360, window.innerHeight - Math.max(0, top));
+    this.style.height = h + "px";
   }
 
   _saveFilters() {
@@ -146,8 +156,11 @@ class FritzMeshPanel extends HTMLElement {
   }
 
   _boot() {
-    this.style.cssText = "display:block;height:100%;overflow:hidden;background:var(--primary-background-color);";
+    this.style.cssText = "display:block;overflow:hidden;background:var(--primary-background-color);";
     this.innerHTML = this._tpl();
+    this._resize();
+    this._onResize = () => { this._resize(); clearTimeout(this._rt); this._rt = setTimeout(() => this._fitNow(), 250); };
+    window.addEventListener("resize", this._onResize);
     this.narrow = this._narrow;
     this._bindCtrl();
     loadD3().then(() => {
@@ -502,7 +515,7 @@ class FritzMeshPanel extends HTMLElement {
 .cd{width:9px;height:9px;border-radius:50%}
 .sep{width:1px;height:20px;background:var(--divider-color,#e0e0e0);margin:0 4px}
 #search{margin-left:auto;padding:5px 10px;border-radius:16px;border:1px solid var(--divider-color,#e0e0e0);background:var(--primary-background-color);color:var(--primary-text-color);font-size:12px;min-width:120px}
-#gw{flex:1;position:relative;overflow:hidden;background:var(--primary-background-color)}
+#gw{flex:1;min-height:200px;position:relative;overflow:hidden;background:var(--primary-background-color)}
 #lo{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:15px;color:var(--secondary-text-color);z-index:5;padding:20px;text-align:center}
 #tt{position:absolute;display:none;background:var(--card-background-color,#fff);border:1px solid var(--divider-color,#ddd);border-radius:8px;pointer-events:none;box-shadow:0 4px 20px rgba(0,0,0,.2);width:270px;z-index:50;overflow:hidden;font-size:12.5px;line-height:1.5}
 .tn{padding:10px 12px 6px;font-size:15px;font-weight:600;border-bottom:1px solid var(--divider-color,#eee);word-break:break-word}

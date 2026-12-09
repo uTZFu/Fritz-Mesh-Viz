@@ -261,6 +261,37 @@ def add_fritz(graph: Graph, idx: HaIndex, fritz: dict) -> str | None:
     return master_id
 
 
+def add_router_trackers(hass: HomeAssistant, graph: Graph, idx: HaIndex,
+                        hub_id: str | None) -> int:
+    """Ersatzquelle: device_tracker der Router-Integration (z.B. „AVM FRITZ!Box Tools“).
+
+    Wird nur genutzt, wenn die direkte Fritz!Box-Abfrage keine Clients liefert.
+    Die Verbindungsart ist dort nicht bekannt → Netz „unbekannt“.
+    """
+    added = 0
+    known_macs = {norm_mac(n.get("mac")) for n in graph.nodes.values() if n.get("mac")}
+    known_ips = {n.get("ip") for n in graph.nodes.values() if n.get("ip")}
+    for st in hass.states.async_all("device_tracker"):
+        a = st.attributes
+        if a.get("source_type") != "router":
+            continue
+        mac, ip = norm_mac(a.get("mac")), str(a.get("ip") or "")
+        if not (mac or ip) or mac in known_macs or (ip and ip in known_ips):
+            continue
+        ha_dev = idx.find_for_ip_mac(ip, mac)
+        desc = idx.describe(ha_dev)
+        nid = "dt:" + (mac or ip)
+        graph.add(nid, [NET_WIFI], name=a.get("host_name") or a.get("friendly_name") or nid,
+                  role="client", band="unknown", active=st.state == "home", ip=ip,
+                  mac=fmt_mac(mac) if mac else "", ha_device_id=ha_dev,
+                  manufacturer=desc.get("manufacturer"), model=desc.get("model"),
+                  area=desc.get("area"),
+                  details={"hint": "Aus Home Assistant (device_tracker) – Verbindungsart unbekannt"})
+        graph.link(hub_id, nid, NET_WIFI, band="unknown", assumed=True)
+        added += 1
+    return added
+
+
 async def add_ha_host(hass: HomeAssistant, graph: Graph, master_id: str | None) -> str:
     """Home Assistant selbst als Knoten (Drehscheibe für Zigbee/BT/Matter)."""
     ip = ""
@@ -413,6 +444,8 @@ def add_matter(hass: HomeAssistant, graph: Graph, idx: HaIndex, ha_id: str) -> s
     iface_enum = Clusters.GeneralDiagnostics.Enums.InterfaceTypeEnum
     role_enum = Clusters.ThreadNetworkDiagnostics.Enums.RoutingRoleEnum
     seen: dict[int, str] = {}
+    candidates = failed = 0
+    last_error = ""
     ext_to_key: dict[str, str] = {}
     neighbors: list[tuple[str, Any]] = []
     thread_name = ""
@@ -420,11 +453,16 @@ def add_matter(hass: HomeAssistant, graph: Graph, idx: HaIndex, ha_id: str) -> s
     for dev in list(idx.dev_reg.devices.values()):
         if not any(i[0] == "matter" for i in dev.identifiers):
             continue
+        candidates += 1
         try:
             node = get_node_from_device_entry(hass, dev)
-        except Exception:  # noqa: BLE001
-            node = None
-        if node is None or node.node_id in seen:
+        except Exception as exc:  # noqa: BLE001
+            node, last_error = None, str(exc)
+            _LOGGER.debug("Matter-Knoten für %s nicht lesbar: %s", dev.name, exc)
+        if node is None:
+            failed += 1
+            continue
+        if node.node_id in seen:
             continue
         key = f"mt:{node.node_id}"
         seen[node.node_id] = key
@@ -507,7 +545,10 @@ def add_matter(hass: HomeAssistant, graph: Graph, idx: HaIndex, ha_id: str) -> s
         graph.link(ha_id, tn, NET_HOST, desc="über Matter-Server / Border-Router", assumed=True)
         for k in orphans:
             graph.link(tn, k, NET_THREAD, assumed=True)
-    return f"{len(seen)} Knoten"
+    if candidates and not seen:
+        return f"Fehler: {candidates} Matter-Geräte, aber keine Knotendaten ({last_error or 'Matter-Server nicht verbunden?'})"
+    extra = f", {failed} nicht lesbar" if failed else ""
+    return f"{len(seen)} Knoten{extra}"
 
 
 def _hw_hex(value: Any) -> str:
@@ -538,6 +579,15 @@ async def build_graph(hass: HomeAssistant, fritz: dict | None, fritz_status: str
 
     master_id = add_fritz(graph, idx, fritz or {})
     ha_id = await add_ha_host(hass, graph, master_id)
+
+    n_clients = sum(1 for n in graph.nodes.values() if n["role"] == "client")
+    if n_clients == 0:
+        try:
+            added = add_router_trackers(hass, graph, idx, master_id or ha_id)
+            if added:
+                sources["fritz"] += f" – Ersatz: {added} Geräte aus HA-device_tracker"
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("Tracker-Fallback: %s", exc)
 
     for name, func in (("zha", add_zha), ("bluetooth", add_bluetooth), ("matter", add_matter)):
         try:

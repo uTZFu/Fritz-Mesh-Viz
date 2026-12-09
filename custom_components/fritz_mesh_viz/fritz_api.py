@@ -70,14 +70,23 @@ async def _post(session: aiohttp.ClientSession, host: str, sid: str, page: str) 
     try:
         async with session.post(
             f"http://{host}/data.lua",
-            data={"sid": sid, "page": page, "lang": "de"},
+            # Dieselben Parameter wie die Weboberfläche – neuere FRITZ!OS-Versionen
+            # liefern sonst teils HTML statt JSON.
+            data={"sid": sid, "page": page, "lang": "de", "xhr": "1", "xhrId": "all", "no_sidrenew": ""},
             timeout=aiohttp.ClientTimeout(total=15),
         ) as r:
             if r.status != 200:
+                _LOGGER.warning("data.lua page=%s: HTTP %s", page, r.status)
                 return None
-            return json.loads(await r.text())
+            text = await r.text()
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            _LOGGER.warning("data.lua page=%s lieferte kein JSON (Anfang: %r)", page, text[:120])
+            return None
+        return parsed if isinstance(parsed, dict) else None
     except Exception as exc:
-        _LOGGER.debug("data.lua page=%s: %s", page, exc)
+        _LOGGER.warning("data.lua page=%s: %s", page, exc)
         return None
 
 
@@ -109,6 +118,8 @@ class FritzMeshClient:
         self._user = user
         self._password = password
         self._sid: str | None = None
+        self.last_home_net: dict | None = None
+        self.last_host_list: dict | None = None
 
     async def _ensure_sid(self, force: bool = False) -> str:
         if force or not self._sid:
@@ -145,6 +156,8 @@ class FritzMeshClient:
             self._session, f"http://{self.host}/hostlist.lua?sid={self._sid}"
         )
 
+        self.last_home_net = home_resp
+        self.last_host_list = host_list
         return _process(home_resp.get("data") or {}, host_list or {})
 
 
@@ -255,16 +268,95 @@ def _extract_ip(d: dict) -> str:
     return ""
 
 
+def _looks_like_device(v) -> bool:
+    return isinstance(v, dict) and any(
+        k in v for k in ("UID", "nameinfo", "conninfo", "ipinfo", "name", "parent"))
+
+
+def _device_list(data: dict) -> list[dict]:
+    """Geräteliste aus verschiedenen FRITZ!OS-Formaten ziehen.
+
+    Bekannt/erwartet: ``data.devices`` als Liste. Andere Versionen liefern ein
+    Objekt (UID → Gerät) oder verschachtelte Listen; als letzte Möglichkeit
+    dienen die Geräte aus ``data.topology.devices``.
+    """
+    def from_container(c) -> list[dict]:
+        if isinstance(c, list):
+            return [d for d in c if isinstance(d, dict)]
+        if isinstance(c, dict):
+            vals = [(k, v) for k, v in c.items() if isinstance(v, dict)]
+            if vals and all(_looks_like_device(v) for _, v in vals):
+                out = []
+                for k, v in vals:
+                    d = dict(v)
+                    d.setdefault("UID", k)
+                    out.append(d)
+                return out
+            out = []
+            for v in c.values():
+                if isinstance(v, (list, dict)):
+                    out.extend(from_container(v))
+            return out
+        return []
+
+    for key in ("devices", "netDevices", "landevices", "active"):
+        found = from_container(data.get(key))
+        if found:
+            return found
+    topo = data.get("topology")
+    if isinstance(topo, dict):
+        found = [d for d in from_container(topo.get("devices")) if len(d) > 2]
+        if found:
+            return found
+    return []
+
+
+def summarize(obj, depth: int = 0, key: str = ""):
+    """Struktur OHNE Inhalte (Namen, IPs, MACs) – für Diagnose und Fehlersuche."""
+    keep = {"kind", "desc", "conn", "category", "type", "band", "rootuid"}
+    if isinstance(obj, dict):
+        if depth >= 7:
+            return f"dict({len(obj)})"
+        items = list(obj.items())
+        if len(items) > 12 and all(isinstance(v, dict) for _, v in items):
+            return {"_dict_of": len(items), "_item": summarize(items[0][1], depth + 1)}
+        return {k: summarize(v, depth + 1, k) for k, v in items[:60]}
+    if isinstance(obj, list):
+        merged: dict = {}
+        for it in obj[:5]:
+            sm = summarize(it, depth + 1)
+            if isinstance(sm, dict):
+                for k, v in sm.items():
+                    merged.setdefault(k, v)
+            else:
+                merged = sm
+        return {"_list": len(obj), "_item": merged or None}
+    if key in keep and isinstance(obj, str) and len(obj) < 24:
+        return obj
+    return type(obj).__name__
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Main processing
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _process(data: dict, host_list: dict) -> dict:
     # Active devices from homeNet
-    active_devices: list[dict] = data.get("devices", [])
-    topology: dict             = data.get("topology", {})
-    root_uid: str              = topology.get("rootuid", "")
-    topo_devs: dict            = topology.get("devices", {})
+    active_devices: list[dict] = _device_list(data)
+    topology = data.get("topology")
+    topology = topology if isinstance(topology, dict) else {}
+    root_uid: str              = str(topology.get("rootuid") or "")
+    topo_devs = topology.get("devices")
+    topo_devs: dict            = topo_devs if isinstance(topo_devs, dict) else {}
+    if not root_uid or root_uid not in {d.get("UID") for d in active_devices}:
+        # Wurzel erraten: als Master markiert, sonst „FRITZ!Box“ im Namen
+        def _nm(d):
+            ni = d.get("nameinfo")
+            return str((ni.get("name") if isinstance(ni, dict) else d.get("name")) or "")
+        cand = [d for d in active_devices if d.get("master") and not d.get("parent")] \
+            or [d for d in active_devices if "fritz!box" in _nm(d).lower()]
+        if cand:
+            root_uid = str(cand[0].get("UID") or "")
 
     # All known hosts from hostlist.lua (includes inactive)
     # hostlist.lua returns {"List": [{MACAddress, IPAddress, HostName, Active, UID?}]}
@@ -403,7 +495,7 @@ def _process(data: dict, host_list: dict) -> dict:
 
     for d in active_devices:
         uid    = d.get("UID", "")
-        parent = d.get("parent") or devices_with_parent.get(uid, "")
+        parent = d.get("parent") or d.get("parent_uid") or devices_with_parent.get(uid, "")
         if not parent or parent not in by_uid:
             continue
 
@@ -432,6 +524,11 @@ def _process(data: dict, host_list: dict) -> dict:
                 "_band_total":      len(all_bands),
             })
 
+    if len(nodes) < 2:
+        _LOGGER.warning(
+            "Fritz!Box lieferte kaum Geräte (%d). Struktur der Antwort: %s – "
+            "bitte die Diagnose der Integration herunterladen und melden.",
+            len(nodes), json.dumps(summarize(data))[:1500])
     _LOGGER.info(
         "Mesh: %d Knoten (%d aktiv, %d inaktiv, %d Repeater), %d Links",
         len(nodes),
