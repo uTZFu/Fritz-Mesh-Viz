@@ -1,0 +1,545 @@
+/**
+ * Netzwerk-Übersicht für Home Assistant
+ * Fritz!Box-Mesh (WLAN/LAN) + Zigbee (ZHA) + Bluetooth + Matter/Thread in einer Ansicht.
+ * Kein ?. / ?? – läuft auch in älteren Browsern / Companion-Apps.
+ */
+
+var STATIC_BASE = "/fritz_mesh_viz_static";
+
+// Filter-Schlüssel → Darstellung
+var KEYS = {
+  "2.4":     { color: "#ff9800", label: "2,4 GHz" },
+  "5":       { color: "#2196f3", label: "5 GHz" },
+  "6":       { color: "#9c27b0", label: "6 GHz" },
+  "unknown": { color: "#9e9e9e", label: "WLAN ?" },
+  "LAN":     { color: "#78909c", label: "LAN" },
+  "zigbee":  { color: "#e53935", label: "Zigbee" },
+  "ble":     { color: "#00acc1", label: "Bluetooth" },
+  "thread":  { color: "#fdd835", label: "Thread / Matter" },
+  "host":    { color: "#9e9e9e", label: "intern" }
+};
+var CHIPS = ["2.4", "5", "6", "LAN", "zigbee", "ble", "thread"];
+var NET_NAMES = { wifi: "WLAN", lan: "LAN", zigbee: "Zigbee", ble: "Bluetooth", thread: "Thread", matter: "Matter" };
+var ROLE_NAMES = {
+  master: "Fritz!Box (Mesh-Master)", repeater: "Mesh-Repeater", client: "Gerät", ha: "Home Assistant",
+  zb_coordinator: "Zigbee-Koordinator", zb_router: "Zigbee-Router", zb_end: "Zigbee-Endgerät",
+  bt_scanner: "Bluetooth-Scanner / Proxy", ble: "Bluetooth-Gerät",
+  thread_router: "Thread-Router", thread_end: "Thread-Endgerät", thread_br: "Thread-Router / Border-Router"
+};
+var HUB_ROLES = { master: 1, repeater: 1, ha: 1 };
+var DIM = 0.08;
+var LS_KEY = "fritz_mesh_viz_filters_v2";
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+  });
+}
+function lsrc(l) { return (l.source && l.source.id) ? l.source.id : l.source; }
+function ltgt(l) { return (l.target && l.target.id) ? l.target.id : l.target; }
+
+function wifiKey(band) { return (band === "2.4" || band === "5" || band === "6") ? band : "unknown"; }
+function linkKey(l) {
+  if (l.net === "wifi") return wifiKey(l.band);
+  if (l.net === "lan") return "LAN";
+  return l.net;
+}
+function nodeKeys(n) {
+  var out = [];
+  (n.networks || []).forEach(function (net) {
+    if (net === "wifi") out.push(wifiKey(n.band));
+    else if (net === "lan") out.push("LAN");
+    else if (net === "matter") out.push("thread");
+    else out.push(net);
+  });
+  return out;
+}
+function nodeColor(n) {
+  var k = nodeKeys(n);
+  if (n.role === "master" || n.role === "repeater") return "#1565c0";
+  if (n.role === "ha") return "#03a9f4";
+  if (n.role === "zb_coordinator") return KEYS.zigbee.color;
+  if (n.role === "bt_scanner") return KEYS.ble.color;
+  return k.length ? KEYS[k[0]].color : "#9e9e9e";
+}
+function nodeR(n) {
+  switch (n.role) {
+    case "master": return 22;
+    case "ha": return 18;
+    case "repeater": case "zb_coordinator": case "bt_scanner": case "thread_br": return 14;
+    case "zb_router": case "thread_router": return 10;
+    default: return n.unknown ? 6 : 8;
+  }
+}
+function nodeIcon(n) {
+  switch (n.role) {
+    case "master": return "⌂";
+    case "repeater": return "⤢";
+    case "ha": return "HA";
+    case "zb_coordinator": return "Z";
+    case "bt_scanner": return "B";
+    case "thread_br": return "T";
+    default: return "";
+  }
+}
+function loadScript(src) {
+  return new Promise(function (res, rej) {
+    var s = document.createElement("script");
+    s.src = src; s.onload = res;
+    s.onerror = function () { rej(new Error("load failed: " + src)); };
+    document.head.appendChild(s);
+  });
+}
+function loadD3() {
+  if (window.d3 && window.d3.forceSimulation) return Promise.resolve();
+  // Lokal mitgeliefert (funktioniert ohne Internet); CDN nur als Rückfall
+  return loadScript(STATIC_BASE + "/d3.min.js").catch(function () {
+    return loadScript("https://cdnjs.cloudflare.com/ajax/libs/d3/7.9.0/d3.min.js");
+  });
+}
+
+class FritzMeshPanel extends HTMLElement {
+  constructor() {
+    super();
+    this._hass = null; this._data = null; this._sim = null; this._timer = null;
+    this._ready = false; this._svg = null; this._g = null; this._zoom = null;
+    this._lg = null; this._ng = null; this._savedT = null; this._fitted = false;
+    this._nd = []; this._ld = []; this._pos = {}; this._narrow = false; this._search = "";
+    this._f = { activeOnly: false, unknownBle: false };
+    var self = this;
+    CHIPS.forEach(function (k) { self._f[k] = true; });
+    this._f.unknown = true;
+    try {
+      var saved = JSON.parse(localStorage.getItem(LS_KEY) || "null");
+      if (saved) Object.keys(saved).forEach(function (k) { if (k in self._f) self._f[k] = !!saved[k]; });
+    } catch (e) { /* kein Speicher verfügbar */ }
+  }
+
+  set hass(h) {
+    this._hass = h;
+    if (!this._ready && this.isConnected) { this._ready = true; this._boot(); }
+  }
+  set narrow(v) {
+    this._narrow = !!v;
+    var b = this.querySelector("#menu");
+    if (b) b.style.display = this._narrow ? "flex" : "none";
+    var pr = this.querySelector(".pr");
+    if (pr) pr.classList.toggle("narrow", this._narrow);
+  }
+  set panel(p) { this._panel = p; }
+  set route(r) { this._route = r; }
+
+  connectedCallback() {
+    if (this._hass && !this._ready) { this._ready = true; this._boot(); return; }
+    if (this._ready && !this._timer && this._svg) {
+      this._fetch();
+      this._timer = setInterval(() => this._fetch(), 60000);
+    }
+  }
+  disconnectedCallback() {
+    clearInterval(this._timer); this._timer = null;
+    if (this._sim) this._sim.stop();
+  }
+
+  _saveFilters() {
+    try { localStorage.setItem(LS_KEY, JSON.stringify(this._f)); } catch (e) { /* egal */ }
+  }
+
+  _boot() {
+    this.style.cssText = "display:block;height:100%;overflow:hidden;background:var(--primary-background-color);";
+    this.innerHTML = this._tpl();
+    this.narrow = this._narrow;
+    this._bindCtrl();
+    loadD3().then(() => {
+      this._initSvg();
+      this._fetch();
+      this._timer = setInterval(() => this._fetch(), 60000);
+    }).catch(err => this._showError("D3 konnte nicht geladen werden: " + err.message));
+  }
+
+  _showError(t) {
+    this._status(t);
+    var lo = this.querySelector("#lo");
+    if (lo) { lo.style.display = "flex"; lo.textContent = t; }
+  }
+
+  _fetch() {
+    if (!this._hass) return;
+    this._hass.connection.sendMessagePromise({ type: "fritz_mesh_viz/get_mesh_data" })
+      .then(data => {
+        this._data = data;
+        this._render();
+        var el = this.querySelector("#lu");
+        if (el) el.textContent = "Stand " + new Date().toLocaleTimeString("de-DE");
+      })
+      .catch(err => this._showError("Fehler: " + ((err && (err.message || err.code)) || String(err))));
+  }
+
+  _initSvg() {
+    var wrap = this.querySelector("#gw");
+    var svg = d3.select(wrap).append("svg").attr("width", "100%").attr("height", "100%").style("display", "block");
+    var g = svg.append("g");
+    var zoom = d3.zoom().scaleExtent([0.05, 8]).on("zoom", ev => {
+      g.attr("transform", ev.transform);
+      this._savedT = ev.transform;
+    });
+    svg.call(zoom).on("dblclick.zoom", null);
+    svg.on("dblclick", () => this._fitNow());
+    svg.on("click", () => this._undim());
+    this._svg = svg; this._g = g; this._zoom = zoom;
+    this._lg = g.append("g");
+    this._ng = g.append("g");
+  }
+
+  _visible() {
+    var f = this._f;
+    var raw = (this._data && this._data.nodes) || [];
+    var nodes = raw.filter(n => {
+      if (HUB_ROLES[n.role]) return true;
+      if (f.activeOnly && !n.active) return false;
+      if (n.unknown && !f.unknownBle) return false;
+      var keys = nodeKeys(n);
+      if (!keys.length) return true;
+      for (var i = 0; i < keys.length; i++) if (f[keys[i]] !== false) return true;
+      return false;
+    });
+    var ids = {};
+    nodes.forEach(n => { ids[n.id] = true; });
+    var links = ((this._data && this._data.links) || []).filter(l =>
+      ids[lsrc(l)] && ids[ltgt(l)] && (l.net === "host" || f[linkKey(l)] !== false));
+    return { nodes: nodes, links: links };
+  }
+
+  _render() {
+    if (!this._data || !this._g) return;
+    var vis = this._visible();
+    var lo = this.querySelector("#lo");
+    if (!vis.nodes.length) { this._showError("Keine Geräte gefunden"); return; }
+    if (lo) lo.style.display = "none";
+
+    // Parallele Verbindungen zwischen demselben Paar nebeneinander zeichnen
+    var pairs = {};
+    vis.links.forEach(l => {
+      var k = [lsrc(l), ltgt(l)].sort().join("|");
+      (pairs[k] = pairs[k] || []).push(l);
+    });
+    var ld = [];
+    Object.keys(pairs).forEach(k => {
+      pairs[k].forEach((l, i) => {
+        var c = Object.assign({}, l);
+        c._bi = i; c._bt = pairs[k].length;
+        c._key = k + "|" + l.net + "|" + (l.band || "") + "|" + i;
+        ld.push(c);
+      });
+    });
+
+    var wrap = this.querySelector("#gw");
+    var W = wrap.clientWidth || 900, H = wrap.clientHeight || 600;
+    var old = this._pos;
+    var nd = vis.nodes.map(n => {
+      var c = Object.assign({}, n), p = old[n.id];
+      if (p) { c.x = p.x; c.y = p.y; }
+      return c;
+    });
+    nd.forEach(n => { if (n.role === "master") { n.fx = W / 2; n.fy = H / 2; } });
+    this._nd = nd; this._ld = ld;
+    var byId = {};
+    nd.forEach(n => { byId[n.id] = n; });
+
+    this._updateStatus(vis);
+
+    if (this._sim) this._sim.stop();
+    var dist = l => {
+      if (l.net === "host") return 45;
+      if (l.net === "zigbee" || l.net === "thread") return 70;
+      if (l.net === "ble") return 55;
+      var t = byId[ltgt(l)];
+      var sp = t ? (t.tx || 0) + (t.rx || 0) : 0;
+      return sp > 1000 ? 90 : sp > 300 ? 120 : sp > 50 ? 150 : 175;
+    };
+    var phys = [], seen = {};
+    ld.forEach(l => { var k = [lsrc(l), ltgt(l)].sort().join("|"); if (!seen[k]) { seen[k] = 1; phys.push(l); } });
+    var warm = Object.keys(old).length > 0;
+    this._sim = d3.forceSimulation(nd)
+      .force("link", d3.forceLink(phys).id(d => d.id).distance(dist).strength(l => l.assumed ? 0.3 : 0.8))
+      .force("charge", d3.forceManyBody().strength(d =>
+        d.role === "master" ? -1600 : HUB_ROLES[d.role] || d.role === "zb_coordinator" ? -900 : -180))
+      .force("center", d3.forceCenter(W / 2, H / 2).strength(0.03))
+      .force("collide", d3.forceCollide().radius(d => nodeR(d) + 14))
+      .alphaDecay(0.03);
+    if (warm) this._sim.alpha(0.3);
+
+    // ── Links ────────────────────────────────────────────────────────────
+    var lSel = this._lg.selectAll("line").data(ld, d => d._key);
+    lSel.exit().remove();
+    var allL = lSel.enter().append("line").attr("stroke-linecap", "round").merge(lSel)
+      .attr("stroke", d => (KEYS[linkKey(d)] || KEYS.host).color)
+      .attr("stroke-width", d => d.net === "lan" ? 3 : d.net === "wifi" ? 2.5 : d.net === "host" ? 1.5 : 2)
+      .attr("stroke-opacity", d => {
+        if (d.assumed) return 0.35;
+        if (d.lqi != null && (d.net === "zigbee" || d.net === "thread")) return 0.25 + 0.65 * Math.min(1, d.lqi / 255);
+        return 0.8;
+      })
+      .attr("stroke-dasharray", d => d.assumed ? "3 5" : d.net === "host" ? "2 4" : d.net === "wifi" ? "8 5" : d.net === "ble" ? "4 3" : null);
+
+    // ── Knoten ───────────────────────────────────────────────────────────
+    var nSel = this._ng.selectAll("g.node").data(nd, d => d.id);
+    nSel.exit().remove();
+    var nEnt = nSel.enter().append("g").attr("class", "node").style("cursor", "pointer")
+      .call(d3.drag()
+        .on("start", (ev, d) => { if (!ev.active) this._sim.alphaTarget(0.3).restart(); d.fx = d.x; d.fy = d.y; })
+        .on("drag", (ev, d) => { d.fx = ev.x; d.fy = ev.y; })
+        .on("end", (ev, d) => { if (!ev.active) this._sim.alphaTarget(0); if (d.role !== "master") { d.fx = null; d.fy = null; } }))
+      .on("click", (ev, d) => { ev.stopPropagation(); this._click(d); })
+      .on("mouseover", (ev, d) => { this._dim(d); this._showTip(ev, d); })
+      .on("mousemove", ev => this._moveTip(ev))
+      .on("mouseout", () => this._undim());
+    nEnt.append("g").attr("class", "ring");
+    nEnt.append("path").attr("class", "body");
+    nEnt.append("text").attr("class", "icon").attr("text-anchor", "middle").attr("dominant-baseline", "central")
+      .attr("pointer-events", "none").attr("fill", "#fff").style("font-weight", "600").style("user-select", "none");
+    nEnt.append("text").attr("class", "lbl").attr("text-anchor", "middle").attr("pointer-events", "none")
+      .attr("fill", "var(--primary-text-color)").style("font-size", "10px").style("user-select", "none");
+
+    var allN = nEnt.merge(nSel);
+    var search = this._search;
+    allN.each(function (d) {
+      var g = d3.select(this), r = nodeR(d);
+      var shape = (d.role === "master" || d.role === "ha")
+        ? "M" + (-r) + "," + (-r + 6) + "q0,-6 6,-6h" + (2 * r - 12) + "q6,0 6,6v" + (2 * r - 12) + "q0,6 -6,6h" + (-(2 * r - 12)) + "q-6,0 -6,-6z"
+        : d3.symbol().type(d3.symbolCircle).size(Math.PI * r * r)();
+      g.select("path.body").attr("d", shape).attr("fill", nodeColor(d))
+        .attr("fill-opacity", d.active ? 1 : 0.35)
+        .attr("stroke", d.active ? "rgba(255,255,255,0.6)" : "#c62828")
+        .attr("stroke-width", d.active ? 1.5 : 2)
+        .attr("stroke-dasharray", d.active ? null : "3 2");
+      // Ring: ein Segment je Netz (Multi-Standard-Geräte)
+      var keys = nodeKeys(d).filter(function (k, i, a) { return a.indexOf(k) === i; });
+      var ring = g.select("g.ring");
+      ring.selectAll("*").remove();
+      if (keys.length > 1 && !HUB_ROLES[d.role]) {
+        var arc = d3.arc().innerRadius(r + 2).outerRadius(r + 5);
+        var step = 2 * Math.PI / keys.length;
+        keys.forEach(function (k, i) {
+          ring.append("path").attr("d", arc({ startAngle: i * step + 0.06, endAngle: (i + 1) * step - 0.06 }))
+            .attr("fill", (KEYS[k] || KEYS.host).color);
+        });
+      }
+      g.select("text.icon").text(nodeIcon(d)).attr("font-size", r > 16 ? "13px" : "10px");
+      var nm = d.name || d.id;
+      g.select("text.lbl").attr("dy", r + 14 + (keys.length > 1 ? 4 : 0))
+        .text(nm.length > 20 ? nm.slice(0, 18) + "…" : nm)
+        .style("font-weight", search && nm.toLowerCase().indexOf(search) >= 0 ? "700" : "400");
+      g.attr("opacity", search && nm.toLowerCase().indexOf(search) < 0 ? 0.2 : 1);
+    });
+
+    // Nur die deduplizierten Links gehen in die Physik – für die übrigen
+    // (parallele Bänder) Endpunkte selbst auflösen.
+    ld.forEach(l => {
+      if (typeof l.source !== "object") l.source = byId[l.source];
+      if (typeof l.target !== "object") l.target = byId[l.target];
+    });
+    this._sim.on("tick", () => {
+      allL.each(function (d) {
+        var sx = d.source.x || 0, sy = d.source.y || 0, tx = d.target.x || 0, ty = d.target.y || 0;
+        var dx = tx - sx, dy = ty - sy, len = Math.sqrt(dx * dx + dy * dy) || 1;
+        var off = (d._bi - (d._bt - 1) / 2) * 5;
+        var ox = -dy / len * off, oy = dx / len * off;
+        d3.select(this).attr("x1", sx + ox).attr("y1", sy + oy).attr("x2", tx + ox).attr("y2", ty + oy);
+      });
+      allN.attr("transform", d => "translate(" + (d.x || 0) + "," + (d.y || 0) + ")");
+    });
+    this._sim.on("end", () => {
+      var pos = {};
+      nd.forEach(n => { pos[n.id] = { x: n.x, y: n.y }; });
+      this._pos = pos;
+      if (!this._fitted) { this._fitted = true; this._fitNow(); }
+    });
+  }
+
+  _updateStatus(vis) {
+    var all = this._data.nodes || [];
+    var src = this._data.sources || {};
+    var names = { fritz: "Fritz!Box", zha: "Zigbee", bluetooth: "Bluetooth", matter: "Matter" };
+    var parts = Object.keys(names).filter(k => src[k]).map(k => {
+      var bad = String(src[k]).indexOf("Fehler") === 0;
+      return '<span class="src' + (bad ? " bad" : "") + '" title="' + esc(src[k]) + '">' + names[k] + ": " + esc(src[k]) + "</span>";
+    });
+    var el = this.querySelector("#st");
+    if (el) el.innerHTML = vis.nodes.length + " von " + all.length + " Knoten · " + vis.links.length + " Verbindungen &nbsp; " + parts.join(" ");
+  }
+
+  _dim(hov) {
+    var conn = {}; conn[hov.id] = true;
+    this._ld.forEach(l => {
+      if (lsrc(l) === hov.id) conn[ltgt(l)] = true;
+      if (ltgt(l) === hov.id) conn[lsrc(l)] = true;
+    });
+    this._ng.selectAll("g.node").attr("opacity", d => conn[d.id] ? 1 : DIM);
+    this._lg.selectAll("line").attr("opacity", d => (lsrc(d) === hov.id || ltgt(d) === hov.id) ? 1 : DIM);
+  }
+  _undim() {
+    this._hideTip();
+    var s = this._search;
+    if (this._ng) this._ng.selectAll("g.node").attr("opacity", d =>
+      s && (d.name || d.id).toLowerCase().indexOf(s) < 0 ? 0.2 : 1);
+    if (this._lg) this._lg.selectAll("line").attr("opacity", 1);
+  }
+
+  _navigate(url) {
+    window.history.pushState(null, "", url);
+    window.dispatchEvent(new CustomEvent("location-changed", { detail: { replace: false } }));
+  }
+
+  _click(d) {
+    if (d.ha_device_id) { this._navigate("/config/devices/device/" + d.ha_device_id); return; }
+    var q = d.ip || d.name || d.id;
+    this._navigate("/config/devices/dashboard?search=" + encodeURIComponent(q));
+  }
+
+  _showTip(ev, d) {
+    var tt = this.querySelector("#tt"); if (!tt) return;
+    var row = (l, v) => '<div class="tr"><span class="tl">' + l + '</span><span class="tv">' + v + "</span></div>";
+    var sec = t => '<div class="ts">' + t + "</div>";
+    var det = d.details || {};
+    var h = '<div class="tn">' + esc(d.name || d.id) + "</div>";
+    var nets = (d.networks || []).map(n => {
+      var k = n === "wifi" ? wifiKey(d.band) : n === "lan" ? "LAN" : n === "matter" ? "thread" : n;
+      return '<span class="nb" style="background:' + (KEYS[k] || KEYS.host).color + '">' + (NET_NAMES[n] || n) + "</span>";
+    }).join("");
+    h += sec("Ger&auml;t");
+    h += row("Typ", esc(ROLE_NAMES[d.role] || d.role));
+    if (nets) h += row("Netze", nets);
+    h += row("Status", d.active ? '<span style="color:#2e7d32">&#9679; verbunden</span>' : '<span style="color:#c62828">&#9679; getrennt / nicht verf&uuml;gbar</span>');
+    if (det.ha_name && det.ha_name !== d.name) h += row("In HA", esc(det.ha_name));
+    if (d.area) h += row("Bereich", esc(d.area));
+    if (d.manufacturer) h += row("Hersteller", esc(d.manufacturer));
+    if (d.model) h += row("Modell", esc(d.model));
+    if (det.firmware) h += row("Firmware", esc(det.firmware));
+    if (d.ip) h += row("IP", esc(d.ip));
+    if (d.mac) h += row("MAC", "<code>" + esc(d.mac) + "</code>");
+    if (det.ieee) h += row("IEEE", "<code>" + esc(det.ieee) + "</code>");
+    if (det.bt_source) h += row("BT-Adresse", "<code>" + esc(det.bt_source) + "</code>");
+    if (d.lqi != null) h += row("LQI", esc(d.lqi));
+    if (d.rssi != null) h += row("RSSI", esc(d.rssi) + " dBm");
+    if (det.hint) h += row("Hinweis", esc(det.hint));
+    if (d.active && d.all_bands && d.all_bands.length) {
+      h += sec("WLAN / LAN");
+      d.all_bands.forEach(b => {
+        var k = b.band === "LAN" ? "LAN" : wifiKey(b.band);
+        h += '<div class="tr"><span class="tl" style="color:' + KEYS[k].color + '">&#9679; ' + esc(b.desc || b.band) + "</span>"
+          + '<span class="tv">&#8595;' + b.speed_rx + " &#8593;" + b.speed_tx + " Mbit/s</span></div>";
+      });
+    }
+    h += '<div class="tk">' + (d.ha_device_id ? "Klicken &#8594; Ger&auml;t in Home Assistant &ouml;ffnen" : "Klicken &#8594; in Home Assistant suchen") + "</div>";
+    tt.innerHTML = h;
+    tt.style.display = "block";
+    this._moveTip(ev);
+  }
+  _moveTip(ev) {
+    var tt = this.querySelector("#tt"); if (!tt) return;
+    var r = this.querySelector("#gw").getBoundingClientRect();
+    var x = ev.clientX - r.left + 16, y = ev.clientY - r.top - 10;
+    if (x + 280 > r.width) x = Math.max(4, ev.clientX - r.left - 290);
+    if (y + tt.offsetHeight > r.height) y = Math.max(4, r.height - tt.offsetHeight - 4);
+    tt.style.left = x + "px"; tt.style.top = y + "px";
+  }
+  _hideTip() { var tt = this.querySelector("#tt"); if (tt) tt.style.display = "none"; }
+
+  _fitNow() {
+    if (!this._g || !this._svg) return;
+    var w = this.querySelector("#gw");
+    var W = w.clientWidth, H = w.clientHeight;
+    try {
+      var b = this._g.node().getBBox();
+      if (!b.width || !b.height || !W || !H) return;
+      var s = Math.min(2, 0.9 / Math.max(b.width / W, b.height / H));
+      var t = d3.zoomIdentity.translate(W / 2 - s * (b.x + b.width / 2), H / 2 - s * (b.y + b.height / 2)).scale(s);
+      this._svg.transition().duration(500).call(this._zoom.transform, t);
+    } catch (e) { /* noch nicht gerendert */ }
+  }
+
+  _bindCtrl() {
+    var q = id => this.querySelector(id);
+    var on = (id, fn) => { var el = q(id); if (el) el.addEventListener("click", fn); };
+    on("#br", () => this._fetch());
+    on("#bfit", () => this._fitNow());
+    on("#menu", () => this.dispatchEvent(new Event("hass-toggle-menu", { bubbles: true, composed: true })));
+    var chip = (id, key) => {
+      var el = q(id); if (!el) return;
+      el.classList.toggle("on", !!this._f[key]);
+      el.addEventListener("click", () => {
+        this._f[key] = !this._f[key];
+        if (key === "2.4") this._f.unknown = this._f[key];
+        el.classList.toggle("on", this._f[key]);
+        this._saveFilters();
+        this._render();
+      });
+    };
+    chip("#ca", "activeOnly");
+    chip("#cu", "unknownBle");
+    CHIPS.forEach(k => chip("#c-" + k.replace(".", ""), k));
+    var s = q("#search");
+    if (s) s.addEventListener("input", () => { this._search = s.value.trim().toLowerCase(); this._render(); });
+  }
+
+  _status(t) { var el = this.querySelector("#st"); if (el) el.textContent = t; }
+
+  _tpl() {
+    var chips = CHIPS.map(k => '<button class="chip" id="c-' + k.replace(".", "") + '"><span class="cd" style="background:' + KEYS[k].color + '"></span>' + KEYS[k].label + "</button>").join("");
+    return `<style>
+.pr{display:flex;flex-direction:column;height:100%;font-family:var(--paper-font-body1_-_font-family,Roboto,sans-serif);background:var(--primary-background-color);color:var(--primary-text-color);overflow:hidden}
+.tb{display:flex;align-items:center;gap:8px;padding:0 12px;height:56px;background:var(--app-header-background-color,var(--primary-color));color:var(--app-header-text-color,#fff);flex-shrink:0;z-index:10;border-bottom:var(--app-header-border-bottom,none)}
+.tt2{flex:1;font-size:20px;font-weight:400;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tbb{background:rgba(255,255,255,.15);border:none;border-radius:4px;color:inherit;padding:6px 10px;cursor:pointer;font-size:13px;display:flex;align-items:center;gap:5px}
+.tbb:hover{background:rgba(255,255,255,.28)}
+#menu{display:none;background:none;padding:8px}
+.narrow .tbb .bl{display:none}
+.narrow #search{margin-left:0;flex:1}
+.fb{display:flex;align-items:center;gap:6px;padding:7px 12px;background:var(--card-background-color);border-bottom:1px solid var(--divider-color,#e0e0e0);flex-shrink:0;flex-wrap:wrap}
+.chip{display:flex;align-items:center;gap:5px;padding:4px 10px;border-radius:16px;border:1px solid var(--divider-color,#e0e0e0);font-size:12px;cursor:pointer;background:transparent;color:var(--primary-text-color);opacity:.55}
+.chip.on{opacity:1;background:var(--secondary-background-color,rgba(0,0,0,.06));border-color:var(--primary-color)}
+.cd{width:9px;height:9px;border-radius:50%}
+.sep{width:1px;height:20px;background:var(--divider-color,#e0e0e0);margin:0 4px}
+#search{margin-left:auto;padding:5px 10px;border-radius:16px;border:1px solid var(--divider-color,#e0e0e0);background:var(--primary-background-color);color:var(--primary-text-color);font-size:12px;min-width:120px}
+#gw{flex:1;position:relative;overflow:hidden;background:var(--primary-background-color)}
+#lo{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:15px;color:var(--secondary-text-color);z-index:5;padding:20px;text-align:center}
+#tt{position:absolute;display:none;background:var(--card-background-color,#fff);border:1px solid var(--divider-color,#ddd);border-radius:8px;pointer-events:none;box-shadow:0 4px 20px rgba(0,0,0,.2);width:270px;z-index:50;overflow:hidden;font-size:12.5px;line-height:1.5}
+.tn{padding:10px 12px 6px;font-size:15px;font-weight:600;border-bottom:1px solid var(--divider-color,#eee);word-break:break-word}
+.ts{padding:5px 12px 3px;font-size:10px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--secondary-text-color);border-top:1px solid var(--divider-color,#eee)}
+.tr{display:flex;justify-content:space-between;align-items:center;padding:3px 12px;gap:8px}
+.tl{color:var(--secondary-text-color);font-size:12px;white-space:nowrap}
+.tv{font-weight:500;font-size:12px;text-align:right;word-break:break-all}
+.tv code{font-size:10px}
+.nb{display:inline-block;color:#fff;border-radius:8px;padding:0 6px;margin-left:3px;font-size:10.5px}
+.tk{padding:7px 12px;border-top:1px solid var(--divider-color,#eee);text-align:center;font-size:11.5px;color:var(--primary-color);font-weight:500}
+.sb{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:5px 12px;font-size:11.5px;color:var(--secondary-text-color);border-top:1px solid var(--divider-color,#e0e0e0);background:var(--card-background-color);flex-shrink:0}
+.src{margin-left:8px;white-space:nowrap}
+.src.bad{color:var(--error-color,#db4437)}
+</style>
+<div class="pr">
+  <div class="tb">
+    <button class="tbb" id="menu" title="Menü"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg></button>
+    <span class="tt2">Netzwerk-Übersicht</span>
+    <button class="tbb" id="bfit" title="Alles einpassen"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M3 3h6v2H5v4H3V3zm12 0h6v6h-2V5h-4V3zM3 15h2v4h4v2H3v-6zm16 4h-4v2h6v-6h-2v4z"/></svg><span class="bl">Einpassen</span></button>
+    <button class="tbb" id="br" title="Neu laden"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M17.65 6.35A7.96 7.96 0 0012 4c-4.42 0-8 3.58-8 8s3.58 8 8 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0112 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg><span class="bl">Aktualisieren</span></button>
+  </div>
+  <div class="fb">
+    <button class="chip" id="ca">Nur aktive</button>
+    <span class="sep"></span>
+    ${chips}
+    <button class="chip" id="cu">Unbekannte BLE</button>
+    <input id="search" type="search" placeholder="Suchen…">
+  </div>
+  <div id="gw">
+    <div id="lo">Lade Netzwerkdaten…</div>
+    <div id="tt"></div>
+  </div>
+  <div class="sb"><span id="st">Initialisiere…</span><span id="lu"></span></div>
+</div>`;
+  }
+}
+
+if (!customElements.get("fritz-mesh-visualization")) {
+  customElements.define("fritz-mesh-visualization", FritzMeshPanel);
+}

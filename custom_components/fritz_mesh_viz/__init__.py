@@ -22,14 +22,15 @@ from .const import (
     CONF_UPDATE_INTERVAL,
     DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
+    FRONTEND_DIR,
     PANEL_ICON,
-    PANEL_JS_FILE,
     PANEL_JS_URL,
     PANEL_STATIC_URL,
     PANEL_TITLE,
     PANEL_URL,
 )
 from .fritz_api import FritzMeshClient
+from .graph import build_graph
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -43,9 +44,9 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     websocket_api.async_register_command(hass, ws_get_mesh_data)
 
     if not hass.data.get(_STATIC_REGISTERED):
-        js_path = Path(__file__).parent / PANEL_JS_FILE
+        frontend_path = Path(__file__).parent / FRONTEND_DIR
         await hass.http.async_register_static_paths(
-            [StaticPathConfig(f"{PANEL_STATIC_URL}/{PANEL_JS_FILE}", str(js_path), False)]
+            [StaticPathConfig(PANEL_STATIC_URL, str(frontend_path), False)]
         )
         hass.data[_STATIC_REGISTERED] = True
     return True
@@ -75,7 +76,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         update_interval=timedelta(seconds=interval),
     )
 
-    await coordinator.async_config_entry_first_refresh()
+    # Kein first_refresh: Ist die Fritz!Box gerade nicht erreichbar, sollen
+    # Zigbee/Bluetooth/Matter trotzdem angezeigt werden.
+    await coordinator.async_refresh()
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
 
     # Falls noch ein Panel von einem früheren Lauf existiert, zuerst entfernen
@@ -115,8 +118,15 @@ async def ws_get_mesh_data(
         return
 
     coordinator: DataUpdateCoordinator = next(iter(domain_data.values()))
-    if coordinator.data is None:
-        connection.send_error(msg["id"], "no_data", "Keine Mesh-Daten verfügbar")
-        return
+    if coordinator.last_update_success:
+        fritz_status = f"{len((coordinator.data or {}).get('nodes', []))} Geräte"
+    else:
+        fritz_status = f"Fehler: {coordinator.last_exception}"
 
-    connection.send_result(msg["id"], coordinator.data)
+    try:
+        result = await build_graph(hass, coordinator.data, fritz_status)
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.exception("Graph konnte nicht erstellt werden")
+        connection.send_error(msg["id"], "graph_failed", str(exc))
+        return
+    connection.send_result(msg["id"], result)
