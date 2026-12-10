@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import floor_registry as fr
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -598,4 +599,31 @@ async def build_graph(hass: HomeAssistant, fritz: dict | None, fritz_status: str
 
     result = graph.as_dict()
     result["sources"] = sources
+    try:
+        result.update(add_spatial(hass, graph))
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.debug("Etagen/Bereiche nicht lesbar: %s", exc)
+        result.update({"floors": [], "areas": []})
     return result
+
+
+def add_spatial(hass: HomeAssistant, graph: Graph) -> dict:
+    """Etage/Bereich je Knoten (aus der HA-Geräteregistry) + Listen für die Karte."""
+    area_reg = ar.async_get(hass)
+    floor_reg = fr.async_get(hass)
+    dev_reg = dr.async_get(hass)
+    areas = {a.id: a for a in area_reg.async_list_areas()}
+    for node in graph.nodes.values():
+        dev = dev_reg.async_get(node["ha_device_id"]) if node.get("ha_device_id") else None
+        area = areas.get(dev.area_id) if dev and dev.area_id else None
+        node["area_id"] = area.id if area else ""
+        node["floor_id"] = (area.floor_id or "") if area else ""
+    floors = [
+        {"id": f.floor_id, "name": f.name, "level": f.level if f.level is not None else 0}
+        for f in floor_reg.async_list_floors()
+    ]
+    floors.sort(key=lambda f: (f["level"], f["name"]))
+    return {
+        "floors": floors,
+        "areas": [{"id": a.id, "name": a.name, "floor_id": a.floor_id or ""} for a in areas.values()],
+    }

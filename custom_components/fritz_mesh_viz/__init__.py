@@ -31,6 +31,7 @@ from .const import (
 )
 from .fritz_api import FritzMeshClient
 from .graph import build_graph
+from .layout import LayoutStore
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -39,11 +40,14 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PLATFORMS = ["update"]
 
 _STATIC_REGISTERED = f"{DOMAIN}_static_registered"
+LAYOUT_KEY = f"{DOMAIN}_layout_store"
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """Einmalige Einrichtung: WebSocket-Command und statischer Pfad für das Panel."""
     websocket_api.async_register_command(hass, ws_get_mesh_data)
+    websocket_api.async_register_command(hass, ws_get_layout)
+    websocket_api.async_register_command(hass, ws_set_layout)
 
     if not hass.data.get(_STATIC_REGISTERED):
         frontend_path = Path(__file__).parent / FRONTEND_DIR
@@ -141,3 +145,34 @@ async def ws_get_mesh_data(
         connection.send_error(msg["id"], "graph_failed", str(exc))
         return
     connection.send_result(msg["id"], result)
+
+
+async def _layout_store(hass: HomeAssistant) -> LayoutStore:
+    store = hass.data.get(LAYOUT_KEY)
+    if store is None:
+        store = LayoutStore(hass)
+        await store.async_load()
+        hass.data[LAYOUT_KEY] = store
+    return store
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/get_layout"})
+@websocket_api.async_response
+async def ws_get_layout(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+) -> None:
+    store = await _layout_store(hass)
+    connection.send_result(msg["id"], store.data)
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): f"{DOMAIN}/set_layout", vol.Required("layout"): dict}
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_set_layout(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
+) -> None:
+    store = await _layout_store(hass)
+    await store.async_save(msg["layout"])
+    connection.send_result(msg["id"], store.data)

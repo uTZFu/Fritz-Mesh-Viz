@@ -102,6 +102,17 @@ http://<your-ha>:8123/fritz-mesh
 
 **Versionen:** Start bei 1.0.0. Jeder Merge auf `main` erhöht über GitHub Actions (`.github/workflows/release.yml`) die Minor-Version um 0.1 (1.0 → 1.1 → 1.2 …), setzt Tag und Release. Home Assistant zeigt Updates über die Entität *Fritz Mesh Viz Update* (Prüfung alle 30 Min; Installation direkt aus dem Release, danach Neustart). HACS prüft in eigenem Rhythmus.
 
+## Räumliche Karte (Etagen, Bereiche, 3D)
+
+Oben im Panel zwischen **Netz** (Kräfte-Graph) und **Karte** umschalten.
+
+- **Etagen und Bereiche** kommen aus Home Assistant (Einstellungen → Bereiche, Zonen & Beschriftungen). Jede Etage ist eine Ebene, jeder Bereich ein Raum; Geräte ohne Bereich landen im Raum „Ohne Bereich“ bzw. auf „Ohne Etage“.
+- **3D-Ansicht** ist frei drehbar (Ziehen = drehen, Rechtsklick = verschieben, Mausrad = zoomen); *Draufsicht* zeigt den Grundriss von oben. Über *Etage* lässt sich eine einzelne Etage isolieren. Verbindungen laufen auch zwischen den Etagen.
+- **Bearbeiten** (nur Administratoren): Geräte per Drag & Drop an ihren echten Ort ziehen, Räume verschieben (Geräte wandern mit) und über den gelben Griff an der Ecke in der Größe ändern. Ein Klick auf ein Gerät erlaubt, es einer anderen Etage zuzuordnen. Positionen werden dauerhaft in Home Assistant gespeichert (`.storage/fritz_mesh_viz.layout`).
+- Alle Filter (Bänder, Zigbee, Bluetooth, Thread/Matter …) gelten auch für die Karte.
+
+**Signalqualität (wie in den HA-Visualisierungen):** Linienstärke nach LQI (Zigbee/Thread: > 200 dick, > 100 mittel) bzw. RSSI (Bluetooth: > −33 dBm dick, > −66 mittel). Der Filter *Signalqualität* färbt Zigbee-/Bluetooth-Linien grün→rot ein. Gepunktete Zigbee-Linien sind Nachbarschaften ohne Eltern/Kind-Beziehung. *ZHA-Scan* stößt das Neueinlesen der Nachbartabellen an.
+
 ## Usage
 
 After setup, a **"Fritz Mesh"** entry appears in the HA sidebar. Click it or navigate directly to:
