@@ -44,15 +44,49 @@ function linkKey(l) {
   if (l.net === "lan") return "LAN";
   return l.net;
 }
-function nodeKeys(n) {
+var KEY_ORDER = ["2.4", "5", "6", "LAN", "zigbee", "ble", "thread", "unknown"];
+var KEYMAP = {};   // Knoten-ID → Liste der Netze, in denen der Knoten Verbindungen hat
+
+function ownNetKeys(n) {
   var out = [];
   (n.networks || []).forEach(function (net) {
-    if (net === "wifi") out.push(wifiKey(n.band));
-    else if (net === "lan") out.push("LAN");
-    else if (net === "matter") out.push("thread");
-    else out.push(net);
+    if (net === "zigbee" || net === "ble") out.push(net);
+    else if (net === "thread" || net === "matter") out.push("thread");
   });
   return out;
+}
+function nodeKeys(n) { return KEYMAP[n.id] || []; }
+
+// Alle Netze eines Knotens: eigene Funknetze (Zigbee/BLE/Thread) + jede Verbindung
+// (WLAN-Band, LAN, …). Home Assistant bekommt zusätzlich die Netze seiner
+// angeschlossenen Geräte (Zigbee-Stick, Bluetooth-Adapter, Thread-Border-Router).
+function computeKeyMap(nodes, links) {
+  var by = {}, sets = {};
+  nodes.forEach(function (n) { by[n.id] = n; sets[n.id] = {}; ownNetKeys(n).forEach(function (k) { sets[n.id][k] = 1; }); });
+  links.forEach(function (l) {
+    var s = lsrc(l), t = ltgt(l);
+    if (l.net === "host") {
+      [[s, t], [t, s]].forEach(function (p) {
+        var a = by[p[0]], b = by[p[1]];
+        if (a && b && a.role === "ha") ownNetKeys(b).forEach(function (k) { sets[a.id][k] = 1; });
+      });
+      return;
+    }
+    var k = linkKey(l);
+    if (sets[s]) sets[s][k] = 1;
+    if (sets[t]) sets[t][k] = 1;
+  });
+  var map = {};
+  nodes.forEach(function (n) {
+    var set = sets[n.id];
+    if (!Object.keys(set).length) {
+      (n.networks || []).forEach(function (net) {
+        set[net === "wifi" ? wifiKey(n.band) : net === "lan" ? "LAN" : net === "matter" ? "thread" : net] = 1;
+      });
+    }
+    map[n.id] = KEY_ORDER.filter(function (k) { return set[k]; });
+  });
+  return map;
 }
 function nodeColor(n) {
   var k = nodeKeys(n);
@@ -146,9 +180,11 @@ class FritzMeshPanel extends HTMLElement {
 
   // HA gibt Custom-Panels keine feste Höhe → height:100% ergab nur ~150px.
   _resize() {
-    var top = this.getBoundingClientRect().top;
-    var h = Math.max(360, window.innerHeight - Math.max(0, top));
-    this.style.height = h + "px";
+    var top = Math.max(0, this.getBoundingClientRect().top);
+    var vh = (window.visualViewport && window.visualViewport.height) || window.innerHeight;
+    this.style.height = Math.max(420, vh - top) + "px";
+    var gw = this.querySelector("#gw");
+    if (gw) this.title = "Ansicht " + Math.round(this.clientWidth) + "x" + Math.round(this.clientHeight) + ", Graph " + Math.round(gw.clientHeight) + "px";
   }
 
   _saveFilters() {
@@ -156,11 +192,14 @@ class FritzMeshPanel extends HTMLElement {
   }
 
   _boot() {
-    this.style.cssText = "display:block;overflow:hidden;background:var(--primary-background-color);";
+    // Basis über Viewport-Einheiten – unabhängig davon, ob HA-Container eine Höhe haben
+    this.style.cssText = "display:block;position:relative;overflow:hidden;height:100vh;height:100dvh;min-height:420px;background:var(--primary-background-color);";
     this.innerHTML = this._tpl();
     this._resize();
     this._onResize = () => { this._resize(); clearTimeout(this._rt); this._rt = setTimeout(() => this._fitNow(), 250); };
     window.addEventListener("resize", this._onResize);
+    // HA legt Header/Sidebar teils erst nach dem ersten Rendern fest → mehrfach nachmessen
+    [150, 600, 1500, 4000].forEach(t => setTimeout(() => { if (this.isConnected) this._resize(); }, t));
     this.narrow = this._narrow;
     this._bindCtrl();
     loadD3().then(() => {
@@ -181,6 +220,7 @@ class FritzMeshPanel extends HTMLElement {
     this._hass.connection.sendMessagePromise({ type: "fritz_mesh_viz/get_mesh_data" })
       .then(data => {
         this._data = data;
+        KEYMAP = computeKeyMap(data.nodes || [], data.links || []);
         this._render();
         var el = this.querySelector("#lu");
         if (el) el.textContent = "Stand " + new Date().toLocaleTimeString("de-DE");
@@ -195,6 +235,7 @@ class FritzMeshPanel extends HTMLElement {
     var zoom = d3.zoom().scaleExtent([0.05, 8]).on("zoom", ev => {
       g.attr("transform", ev.transform);
       this._savedT = ev.transform;
+      this._labelVis();
     });
     svg.call(zoom).on("dblclick.zoom", null);
     svg.on("dblclick", () => this._fitNow());
@@ -278,6 +319,8 @@ class FritzMeshPanel extends HTMLElement {
       .force("charge", d3.forceManyBody().strength(d =>
         d.role === "master" ? -1600 : HUB_ROLES[d.role] || d.role === "zb_coordinator" ? -900 : -180))
       .force("center", d3.forceCenter(W / 2, H / 2).strength(0.03))
+      .force("x", d3.forceX(W / 2).strength(0.025))
+      .force("y", d3.forceY(H / 2).strength(0.025))
       .force("collide", d3.forceCollide().radius(d => nodeR(d) + 14))
       .alphaDecay(0.03);
     if (warm) this._sim.alpha(0.3);
@@ -318,9 +361,7 @@ class FritzMeshPanel extends HTMLElement {
     var search = this._search;
     allN.each(function (d) {
       var g = d3.select(this), r = nodeR(d);
-      var shape = (d.role === "master" || d.role === "ha")
-        ? "M" + (-r) + "," + (-r + 6) + "q0,-6 6,-6h" + (2 * r - 12) + "q6,0 6,6v" + (2 * r - 12) + "q0,6 -6,6h" + (-(2 * r - 12)) + "q-6,0 -6,-6z"
-        : d3.symbol().type(d3.symbolCircle).size(Math.PI * r * r)();
+      var shape = d3.symbol().type(d3.symbolCircle).size(Math.PI * r * r)();
       g.select("path.body").attr("d", shape).attr("fill", nodeColor(d))
         .attr("fill-opacity", d.active ? 1 : 0.35)
         .attr("stroke", d.active ? "rgba(255,255,255,0.6)" : "#c62828")
@@ -330,17 +371,17 @@ class FritzMeshPanel extends HTMLElement {
       var keys = nodeKeys(d).filter(function (k, i, a) { return a.indexOf(k) === i; });
       var ring = g.select("g.ring");
       ring.selectAll("*").remove();
-      if (keys.length > 1 && !HUB_ROLES[d.role]) {
-        var arc = d3.arc().innerRadius(r + 2).outerRadius(r + 5);
-        var step = 2 * Math.PI / keys.length;
+      if (keys.length > 1 || (HUB_ROLES[d.role] && keys.length >= 1)) {
+        var arc = d3.arc().innerRadius(r + 2).outerRadius(r + 6);
+        var step = 2 * Math.PI / keys.length, gap = keys.length > 1 ? 0.06 : 0;
         keys.forEach(function (k, i) {
-          ring.append("path").attr("d", arc({ startAngle: i * step + 0.06, endAngle: (i + 1) * step - 0.06 }))
+          ring.append("path").attr("d", arc({ startAngle: i * step + gap, endAngle: (i + 1) * step - gap - (keys.length === 1 ? 0.0001 : 0) }))
             .attr("fill", (KEYS[k] || KEYS.host).color);
         });
       }
       g.select("text.icon").text(nodeIcon(d)).attr("font-size", r > 16 ? "13px" : "10px");
       var nm = d.name || d.id;
-      g.select("text.lbl").attr("dy", r + 14 + (keys.length > 1 ? 4 : 0))
+      g.select("text.lbl").attr("dy", r + 15 + (keys.length > 1 || HUB_ROLES[d.role] ? 4 : 0))
         .text(nm.length > 20 ? nm.slice(0, 18) + "…" : nm)
         .style("font-weight", search && nm.toLowerCase().indexOf(search) >= 0 ? "700" : "400");
       g.attr("opacity", search && nm.toLowerCase().indexOf(search) < 0 ? 0.2 : 1);
@@ -352,6 +393,7 @@ class FritzMeshPanel extends HTMLElement {
       if (typeof l.source !== "object") l.source = byId[l.source];
       if (typeof l.target !== "object") l.target = byId[l.target];
     });
+    this._labelVis();
     this._sim.on("tick", () => {
       allL.each(function (d) {
         var sx = d.source.x || 0, sy = d.source.y || 0, tx = d.target.x || 0, ty = d.target.y || 0;
@@ -368,6 +410,13 @@ class FritzMeshPanel extends HTMLElement {
       this._pos = pos;
       if (!this._fitted) { this._fitted = true; this._fitNow(); }
     });
+  }
+
+  _labelVis() {
+    if (!this._ng) return;
+    var k = this._savedT ? this._savedT.k : 1, many = this._nd.length > 40;
+    this._ng.selectAll("text.lbl").attr("display", d =>
+      (!many || k >= 0.9 || HUB_ROLES[d.role] || d.role === "zb_coordinator" || d.role === "bt_scanner") ? null : "none");
   }
 
   _updateStatus(vis) {
@@ -416,10 +465,8 @@ class FritzMeshPanel extends HTMLElement {
     var sec = t => '<div class="ts">' + t + "</div>";
     var det = d.details || {};
     var h = '<div class="tn">' + esc(d.name || d.id) + "</div>";
-    var nets = (d.networks || []).map(n => {
-      var k = n === "wifi" ? wifiKey(d.band) : n === "lan" ? "LAN" : n === "matter" ? "thread" : n;
-      return '<span class="nb" style="background:' + (KEYS[k] || KEYS.host).color + '">' + (NET_NAMES[n] || n) + "</span>";
-    }).join("");
+    var nets = nodeKeys(d).map(k =>
+      '<span class="nb" style="background:' + (KEYS[k] || KEYS.host).color + '">' + esc((KEYS[k] || KEYS.host).label) + "</span>").join("");
     h += sec("Ger&auml;t");
     h += row("Typ", esc(ROLE_NAMES[d.role] || d.role));
     if (nets) h += row("Netze", nets);

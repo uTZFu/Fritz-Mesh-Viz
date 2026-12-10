@@ -6,9 +6,12 @@ import hashlib
 import json
 import logging
 import re
+import time
 import xml.etree.ElementTree as ET
 
 import aiohttp
+
+from .fritz_tr064 import TR064Error, fetch_raw, parse_mesh
 
 
 def _upper(v) -> str:
@@ -120,6 +123,9 @@ class FritzMeshClient:
         self._sid: str | None = None
         self.last_home_net: dict | None = None
         self.last_host_list: dict | None = None
+        self.last_mesh: dict | None = None
+        self.tr064_error: str = ""
+        self._tr064_retry_at: float = 0.0
 
     async def _ensure_sid(self, force: bool = False) -> str:
         if force or not self._sid:
@@ -135,7 +141,43 @@ class FritzMeshClient:
             resp = await _post(self._session, self.host, sid, "homeNet")
         return resp
 
+    async def _try_tr064(self) -> dict | None:
+        """Vollständige Mesh-Liste per TR-064. Bei Fehlern 30 min Pause (Fritz!Box-Login-Sperre)."""
+        if time.monotonic() < self._tr064_retry_at:
+            return None
+        users = [self._user] if self._user else ["admin", "dslf-config"]
+        err = ""
+        for user in users:
+            try:
+                mesh, hosts = await fetch_raw(self._session, self.host, user, self._password)
+                data = parse_mesh(mesh, hosts)
+            except TR064Error as exc:
+                err = str(exc)
+                if "abgelehnt" not in err:
+                    break          # anderer Benutzername würde nichts ändern
+                continue
+            except Exception as exc:  # noqa: BLE001
+                err = f"{type(exc).__name__}: {exc}"
+                break
+            if len(data["nodes"]) < 2:
+                err = "Mesh-Liste enthält weniger als 2 Geräte"
+                self.last_mesh = mesh
+                break
+            self.last_mesh = mesh
+            self.tr064_error = ""
+            return data
+        self.tr064_error = err
+        self._tr064_retry_at = time.monotonic() + 1800
+        _LOGGER.warning("TR-064 Mesh-Liste nicht nutzbar (%s) – Rückfall auf data.lua. "
+                        "Nächster Versuch in 30 Minuten.", err)
+        return None
+
     async def test_connection(self) -> bool:
+        try:
+            if await self._try_tr064():
+                return True
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("TR-064 test: %s", exc)
         try:
             resp = await self._home_net()
             return resp is not None and "data" in resp
@@ -147,9 +189,14 @@ class FritzMeshClient:
             return False
 
     async def fetch_mesh_data(self) -> dict:
+        data = await self._try_tr064()
+        if data is not None:
+            data["meta"] = {"source": "TR-064", "tr064_error": ""}
+            return data
+
         home_resp = await self._home_net()
         if not home_resp or "data" not in home_resp:
-            raise RuntimeError("homeNet lieferte keine Daten")
+            raise RuntimeError("homeNet lieferte keine Daten" + (f" (TR-064: {self.tr064_error})" if self.tr064_error else ""))
 
         # Host-Liste: enthält auch inaktive Geräte (optional, Fehler sind unkritisch)
         host_list = await _get_json(
@@ -158,7 +205,9 @@ class FritzMeshClient:
 
         self.last_home_net = home_resp
         self.last_host_list = host_list
-        return _process(home_resp.get("data") or {}, host_list or {})
+        data = _process(home_resp.get("data") or {}, host_list or {})
+        data["meta"] = {"source": "data.lua", "tr064_error": self.tr064_error}
+        return data
 
 
 # ─────────────────────────────────────────────────────────────────────────────

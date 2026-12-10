@@ -1,7 +1,7 @@
 """Konstanten für Fritz!Box Mesh Visualization."""
 
 DOMAIN = "fritz_mesh_viz"
-VERSION = "2.0.0"
+VERSION = "1.0.0"
 
 CONF_FRITZ_HOST     = "fritz_host"
 CONF_FRITZ_USER     = "fritz_user"
@@ -21,3 +21,6 @@ FRONTEND_DIR = "frontend"
 PANEL_JS_FILE = "fritz-mesh-panel.js"
 PANEL_STATIC_URL = f"/{DOMAIN}_static"
 PANEL_JS_URL = f"{PANEL_STATIC_URL}/{PANEL_JS_FILE}?v={VERSION}"
+
+# Update-Prüfung gegen GitHub (Releases werden bei jedem Merge automatisch erzeugt)
+GITHUB_REPO = "uTZFu/Fritz-Mesh-Viz"
