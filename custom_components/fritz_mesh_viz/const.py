@@ -1,7 +1,7 @@
 """Konstanten für Fritz!Box Mesh Visualization."""
 
 DOMAIN = "fritz_mesh_viz"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 CONF_FRITZ_HOST     = "fritz_host"
 CONF_FRITZ_USER     = "fritz_user"
