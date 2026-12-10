@@ -36,6 +36,8 @@ _LOGGER = logging.getLogger(__name__)
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
+PLATFORMS = ["update"]
+
 _STATIC_REGISTERED = f"{DOMAIN}_static_registered"
 
 
@@ -96,14 +98,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         js_url=PANEL_JS_URL,
     )
 
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
     _LOGGER.info("Fritz Mesh Panel bereit unter /%s", PANEL_URL)
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     frontend.async_remove_panel(hass, PANEL_URL, warn_if_unknown=False)
     hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
-    return True
+    return unloaded
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/get_mesh_data"})
@@ -120,7 +125,12 @@ async def ws_get_mesh_data(
 
     coordinator: DataUpdateCoordinator = next(iter(domain_data.values()))
     if coordinator.last_update_success:
-        fritz_status = f"{len((coordinator.data or {}).get('nodes', []))} Geräte"
+        fd = coordinator.data or {}
+        meta = fd.get("meta") or {}
+        routers = sum(1 for n in fd.get("nodes", []) if n.get("type") in ("master", "repeater"))
+        fritz_status = f"{len(fd.get('nodes', []))} Geräte, {routers} Router ({meta.get('source', '?')})"
+        if meta.get("tr064_error"):
+            fritz_status += f" – TR-064: {meta['tr064_error']}"
     else:
         fritz_status = f"Fehler: {coordinator.last_exception}"
 

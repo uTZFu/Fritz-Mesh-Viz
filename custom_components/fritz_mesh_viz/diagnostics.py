@@ -23,6 +23,8 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigE
         "fritz_last_update_success": bool(coordinator and coordinator.last_update_success),
         "fritz_last_exception": str(getattr(coordinator, "last_exception", "") or ""),
         "fritz_homeNet_structure": summarize(getattr((client or object()), "last_home_net", None)),
+        "fritz_tr064_error": getattr(client, "tr064_error", ""),
+        "fritz_mesh_structure": summarize(getattr(client, "last_mesh", None)),
         "fritz_hostlist_structure": summarize(getattr((client or object()), "last_host_list", None)),
         "sources": graph["sources"],
         "nodes_by_role": roles,

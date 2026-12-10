@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.png" width="128" alt="Fritz Mesh Viz Logo"></p>
+
 # Fritz!Box Mesh Visualization for Home Assistant
 
 [![HACS Custom Repository](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
@@ -88,6 +90,17 @@ http://<your-ha>:8123/fritz-mesh
 **Username note:** If you have not configured a Fritz!Box user under *Settings → Fritz!Box Users*, leave the username field empty and enter the Fritz!Box admin password.
 
 ---
+
+## Fritz!Box-Zugriff (TR-064) & Versionierung
+
+**Datenquelle:** Die Integration liest die Mesh-Topologie bevorzugt über TR-064 (`X_AVM-DE_GetMeshListPath`). Das liefert alle Geräte inkl. Band (2,4 / 5 / 6 GHz) und LAN. Voraussetzungen:
+
+- In der Fritz!Box: *Heimnetz → Netzwerk → Netzwerkeinstellungen → „Zugriff für Anwendungen zulassen"* aktivieren.
+- Ein Benutzer mit Berechtigung „FRITZ!Box Einstellungen". Bleibt das Benutzerfeld leer, werden `admin` und `dslf-config` probiert.
+- Schlägt TR-064 fehl, wird automatisch auf `data.lua` (Heimnetz-Seite) zurückgegriffen; der nächste TR-064-Versuch folgt nach 30 Minuten. Der Grund steht in der Fußzeile des Panels.
+- Bei fehlenden Geräten: *Einstellungen → Geräte & Dienste → Fritz Mesh Viz → Diagnose herunterladen* (enthält nur die Struktur, keine Werte) und als Issue anhängen.
+
+**Versionen:** Start bei 1.0.0. Jeder Merge auf `main` erhöht über GitHub Actions (`.github/workflows/release.yml`) die Minor-Version um 0.1 (1.0 → 1.1 → 1.2 …), setzt Tag und Release. Home Assistant zeigt Updates über die Entität *Fritz Mesh Viz Update* (Prüfung alle 30 Min; Installation direkt aus dem Release, danach Neustart). HACS prüft in eigenem Rhythmus.
 
 ## Usage
 
