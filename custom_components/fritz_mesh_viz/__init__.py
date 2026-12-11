@@ -1,4 +1,4 @@
-"""Fritz!Box Mesh Visualization – Home Assistant Integration."""
+"""Home Mesh – Home Assistant Integration (Fritz!Box, Zigbee, Bluetooth, Matter/Thread)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import voluptuous as vol
 from homeassistant.components import frontend, panel_custom, websocket_api
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -23,6 +23,7 @@ from .const import (
     DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
     FRONTEND_DIR,
+    OLD_PANEL_URL,
     PANEL_ICON,
     PANEL_JS_URL,
     PANEL_STATIC_URL,
@@ -31,6 +32,7 @@ from .const import (
 )
 from .fritz_api import FritzMeshClient
 from .graph import build_graph
+from .hotreload import async_hot_reload
 from .layout import LayoutStore
 
 _LOGGER = logging.getLogger(__name__)
@@ -48,6 +50,12 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     websocket_api.async_register_command(hass, ws_get_mesh_data)
     websocket_api.async_register_command(hass, ws_get_layout)
     websocket_api.async_register_command(hass, ws_set_layout)
+
+    async def _hot_reload(call: ServiceCall) -> None:
+        """Neuen Code nach einem HACS-Update ohne Neustart aktivieren."""
+        hass.async_create_background_task(async_hot_reload(hass), f"{DOMAIN}_hot_reload")
+
+    hass.services.async_register(DOMAIN, "reload_code", _hot_reload)
 
     if not hass.data.get(_STATIC_REGISTERED):
         frontend_path = Path(__file__).parent / FRONTEND_DIR
@@ -89,11 +97,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
 
     # Falls noch ein Panel von einem früheren Lauf existiert, zuerst entfernen
-    frontend.async_remove_panel(hass, PANEL_URL, warn_if_unknown=False)
+    for url in (PANEL_URL, OLD_PANEL_URL):
+        frontend.async_remove_panel(hass, url, warn_if_unknown=False)
 
     await panel_custom.async_register_panel(
         hass,
-        webcomponent_name="fritz-mesh-visualization",
+        webcomponent_name="home-mesh-panel",
         sidebar_title=PANEL_TITLE,
         sidebar_icon=PANEL_ICON,
         frontend_url_path=PANEL_URL,
@@ -104,7 +113,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
-    _LOGGER.info("Fritz Mesh Panel bereit unter /%s", PANEL_URL)
+    _LOGGER.info("Home Mesh Panel bereit unter /%s", PANEL_URL)
     return True
 
 

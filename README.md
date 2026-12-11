@@ -1,6 +1,8 @@
-<p align="center"><img src="assets/logo.png" width="128" alt="Fritz Mesh Viz Logo"></p>
+<p align="center"><img src="assets/logo.png" width="128" alt="Home Mesh Logo"></p>
 
-# Fritz!Box Mesh Visualization for Home Assistant
+# Home Mesh for Home Assistant
+
+> Früher „Fritz Mesh Viz". Der Name wurde geändert, weil das Projekt längst mehr zeigt als die Fritz!Box: WLAN/LAN-Mesh, Zigbee (ZHA), Bluetooth und Matter/Thread in **einer** Ansicht. Der interne Domain-Name `fritz_mesh_viz` bleibt unverändert, damit bestehende Installationen (Einrichtung, gespeicherter Grundriss) weiterlaufen.
 
 [![HACS Custom Repository](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
 [![Home Assistant](https://img.shields.io/badge/Home%20Assistant-2024.11%2B-blue.svg)](https://www.home-assistant.io/)
@@ -48,9 +50,9 @@ http://<your-ha>:8123/fritz-mesh
 
 1. Open HACS → ⋮ → **Custom repositories**
 2. Add `https://github.com/uTZFu/Fritz-Mesh-Viz` (Type: **Integration**)
-3. Install **Fritz!Box Mesh Visualization**
+3. Install **Home Mesh**
 4. Restart Home Assistant
-5. Go to **Settings → Devices & Services → Add Integration** → search for **Fritz!Box Mesh Visualization**
+5. Go to **Settings → Devices & Services → Add Integration** → search for **Home Mesh**
 
 ### Manual
 
@@ -71,7 +73,7 @@ http://<your-ha>:8123/fritz-mesh
            └── translations/
    ```
 3. Restart Home Assistant
-4. Go to **Settings → Devices & Services → Add Integration** → search for **Fritz!Box Mesh Visualization**
+4. Go to **Settings → Devices & Services → Add Integration** → search for **Home Mesh**
 
 > **Upgrading from 1.0.x:** the panel JavaScript is now served directly from the integration folder.
 > Copying `fritz-mesh-panel.js` to `config/www/` is no longer needed — you can delete the old `config/www/fritz-mesh-panel.js`.
@@ -98,9 +100,9 @@ http://<your-ha>:8123/fritz-mesh
 - In der Fritz!Box: *Heimnetz → Netzwerk → Netzwerkeinstellungen → „Zugriff für Anwendungen zulassen"* aktivieren.
 - Ein Benutzer mit Berechtigung „FRITZ!Box Einstellungen". Bleibt das Benutzerfeld leer, werden `admin` und `dslf-config` probiert.
 - Schlägt TR-064 fehl, wird automatisch auf `data.lua` (Heimnetz-Seite) zurückgegriffen; der nächste TR-064-Versuch folgt nach 30 Minuten. Der Grund steht in der Fußzeile des Panels.
-- Bei fehlenden Geräten: *Einstellungen → Geräte & Dienste → Fritz Mesh Viz → Diagnose herunterladen* (enthält nur die Struktur, keine Werte) und als Issue anhängen.
+- Bei fehlenden Geräten: *Einstellungen → Geräte & Dienste → Home Mesh → Diagnose herunterladen* (enthält nur die Struktur, keine Werte) und als Issue anhängen.
 
-**Versionen:** Start bei 1.0.0. Jeder Merge auf `main` erhöht über GitHub Actions (`.github/workflows/release.yml`) die Minor-Version um 0.1 (1.0 → 1.1 → 1.2 …), setzt Tag und Release. Home Assistant zeigt Updates über die Entität *Fritz Mesh Viz Update* (Prüfung alle 30 Min; Installation direkt aus dem Release, danach Neustart). HACS prüft in eigenem Rhythmus.
+**Versionen:** Start bei 1.0.0. Jeder Merge auf `main` erhöht über GitHub Actions (`.github/workflows/release.yml`) die Minor-Version um 0.1 (1.0 → 1.1 → 1.2 …), setzt Tag und Release. Home Assistant zeigt Updates über die Entität *Home Mesh Update* (Prüfung alle 30 Min; Installation direkt aus dem Release, danach wird der Code **ohne Neustart** neu geladen – siehe unten). HACS prüft in eigenem Rhythmus.
 
 ## Räumliche Karte (Etagen, Bereiche, 3D)
 
@@ -137,7 +139,7 @@ Bluetooth LE kennt kein Routing; „Router" bedeutet hier Proxy. Border-Router s
 
 ## Usage
 
-After setup, a **"Fritz Mesh"** entry appears in the HA sidebar. Click it or navigate directly to:
+After setup, a **"Home Mesh"** entry appears in the HA sidebar. Click it or navigate directly to:
 ```
 http://<your-ha>:8123/fritz-mesh
 ```
@@ -241,3 +243,10 @@ MIT © 2025
 ## Keywords
 
 `home-assistant` `homeassistant` `custom-integration` `hacs` `fritzbox` `fritz-box` `avm` `mesh` `wifi` `network-visualization` `d3js` `force-graph` `smart-home` `home-network` `fritzos` `mesh-network` `network-topology`
+
+
+## Neu in v1.3
+
+- **Ein Gerät = ein Knoten.** Geräte, die in mehreren Netzen auftauchen (WLAN + Bluetooth + Matter/Thread), werden zu einem Knoten vereint: über die HA-Geräteregistry, Bluetooth-Adresse neben der WLAN-MAC (ESP32: BT = WLAN + 2), IP/MAC (mDNS, device_tracker, ARP, EUI-64-IPv6) und eindeutige Gerätenamen. Was wie zusammengeführt wurde, steht im Tooltip („Zusammengeführt") und in der Diagnose. Nicht eindeutige Treffer werden bewusst *nicht* vereint.
+- **Qualitätswerte statt Linienfarben.** In der Mitte jeder Verbindung steht ein Badge mit dem Messwert: LQI (Zigbee/Thread), dBm (Bluetooth), Mbit/s (WLAN/LAN). Der Punkt im Badge zeigt die Qualität (grün → rot). Ein-/Ausblenden über den Chip *Qualitätswerte*; bei sehr vielen Verbindungen blenden sich die Badges beim Herauszoomen bzw. in der 3D-Ansicht „Alle Etagen" automatisch aus.
+- **Update ohne Neustart.** Nach „Installieren" werden Einträge entladen, Module und Loader-Cache verworfen und der Code neu importiert. Danach die Browserseite neu laden (F5). Für HACS-Updates: Dienst `fritz_mesh_viz.reload_code` aufrufen. Grenzen: Änderungen an `requirements` oder anderen Python-Paketen brauchen weiterhin einen Neustart; schlägt das Neuladen fehl, erscheint ein Hinweis.
