@@ -15,7 +15,7 @@ var KEYS = {
   "LAN":     { color: "#78909c", label: "LAN" },
   "zigbee":  { color: "#e53935", label: "Zigbee" },
   "ble":     { color: "#00acc1", label: "Bluetooth" },
-  "thread":  { color: "#fdd835", label: "Thread / Matter" },
+  "thread":  { color: "#fdd835", label: "Matter / Thread" },
   "host":    { color: "#9e9e9e", label: "intern" }
 };
 var CHIPS = ["2.4", "5", "6", "LAN", "zigbee", "ble", "thread"];
@@ -187,7 +187,7 @@ class HomeMeshPanel extends HTMLElement {
     this._ready = false; this._svg = null; this._g = null; this._zoom = null;
     this._lg = null; this._ng = null; this._savedT = null; this._fitted = false;
     this._nd = []; this._ld = []; this._pos = {}; this._narrow = false; this._search = "";
-    this._f = { activeOnly: false, unknownBle: false, badges: true, matter: true, radial: false };
+    this._f = { activeOnly: false, unknownBle: false, badges: true, radial: false };
     this._tool = "move"; this._mode = "graph"; this._map = null; this._layout = null; this._floorSel = "all"; this._view = "3d"; this._edit = false;
     var self = this;
     CHIPS.forEach(function (k) { self._f[k] = true; });
@@ -302,7 +302,6 @@ class HomeMeshPanel extends HTMLElement {
       if (HUB_ROLES[n.role]) return true;
       if (f.activeOnly && !n.active) return false;
       if (n.unknown && !f.unknownBle) return false;
-      if (f.matter === false && (n.networks || []).indexOf("matter") >= 0 && !isHub(n)) return false;   // "Matter ausblenden"
       var keys = nodeKeys(n);
       if (!keys.length) return true;
       for (var i = 0; i < keys.length; i++) if (f[keys[i]] !== false) return true;
@@ -556,6 +555,7 @@ class HomeMeshPanel extends HTMLElement {
       onClick: d => self._click(d),
       onSelect: d => self._selectNode(d),
       onNotice: t => self._status2(t),
+      onGeo: t => { self._attrGeo = t; self._attrRefresh(); },
       onChange: layout => { self._saveLayout(layout); if (self.querySelector("#dl").style.display === "flex") self._renderDevList(); }
     };
   }
@@ -567,8 +567,12 @@ class HomeMeshPanel extends HTMLElement {
     if (!vis.nodes.length) { this._showError("Keine Geräte gefunden"); return; }
     if (lo) lo.style.display = "none";
     this._updateStatus(vis);
+    var cfg = (this._hass && this._hass.config) || {};
+    if (typeof cfg.latitude === "number" && typeof cfg.longitude === "number") this._map.setDefaultGeo(cfg.latitude, cfg.longitude);
+    if (this._layout && this._layout.geo && this._layout.geo.style !== "off") this._geoOk = true;   // einmal bestätigt
     this._map.setData({ nodes: vis.nodes, links: vis.links, floors: this._data.floors || [], areas: this._data.areas || [] },
       this._layout, !fresh);
+    this._geoButton();
     var sel = this.querySelector("#mf");
     var cur = this._floorSel;
     var opts = '<option value="all">Alle Etagen</option>' + this._map.floorList().map(f =>
@@ -606,9 +610,36 @@ class HomeMeshPanel extends HTMLElement {
       : "Gerät/Raum ziehen · gelber Griff = Raum skalieren · blauer Griff = Etage skalieren · Etagenfläche ziehen = Etage verschieben";
   }
 
+  _attrRefresh() {
+    var el = this.querySelector("#attr"); if (!el) return;
+    var parts = [];
+    if (this._attrOsm) parts.push("Gebäudeumriss © OpenStreetMap-Mitwirkende (ODbL)");
+    if (this._attrGeo) parts.push(this._attrGeo);
+    el.textContent = parts.join(" · ");
+    el.style.display = parts.length ? "block" : "none";
+  }
+
+  _geoButton() {
+    var b = this.querySelector("#mgeo"); if (!b || !this._map) return;
+    var st = this._map.geoStyle();
+    b.textContent = "Karte: " + (st === "osm" ? "Straße" : st === "sat" ? "Satellit" : "aus");
+    b.classList.toggle("on", st !== "off");
+  }
+
+  _geoCycle() {
+    if (!this._map) return;
+    var cur = this._map.geoStyle(), next = cur === "off" ? "osm" : cur === "osm" ? "sat" : "off";
+    if (cur === "off" && !this._geoOk) {
+      if (!window.confirm("Für die Hintergrundkarte lädt dein Browser Kartenkacheln von tile.openstreetmap.org bzw. server.arcgisonline.com (Satellit) für die Umgebung deines in Home Assistant eingestellten Standorts. Dabei erfährt der Kartendienst ungefähr, wo du wohnst.\n\nFortfahren?")) return;
+      this._geoOk = true;
+    }
+    if (!this._map.setGeoStyle(next)) { this._status2("In Home Assistant ist kein Standort konfiguriert."); return; }
+    this._geoButton();
+  }
+
   _osmInfo() {
     var q = id => this.querySelector(id), inf = this._map && this._map.buildingInfo();
-    q("#attr").style.display = inf ? "block" : "none";
+    this._attrOsm = !!inf; this._attrRefresh();
     q("#mosmx").style.display = inf ? "" : "none";
     q("#mosm").textContent = inf ? "OSM-Umriss neu laden" : "OSM-Umriss laden";
     if (inf) this._status2("Gebäude" + (inf.name ? " " + inf.name : "") + ": " + inf.w.toFixed(1) + " × " + inf.d.toFixed(1) + " m, " +
@@ -630,7 +661,7 @@ class HomeMeshPanel extends HTMLElement {
         .then(j => {
           var res = window.FmvMap.parseOsm(j, lat, lon);
           if (!res.building) { this._status2("Kein Gebäude am HA-Standort gefunden (" + res.found + " Gebäude in der Nähe). Standort in HA prüfen."); return; }
-          this._map.setBuilding(res.building, res.context);
+          this._map.setBuilding(res.building, res.context, res.geo);
           this._osmInfo();
         })
         .catch(() => { clearTimeout(t); return tryNext(i + 1); });
@@ -874,8 +905,6 @@ class HomeMeshPanel extends HTMLElement {
       this._saveFilters(); this._render();
     });
     if (q("#cq")) q("#cq").classList.toggle("on", this._f.badges !== false);
-    on("#cm", () => { this._f.matter = !this._f.matter; q("#cm").classList.toggle("on", this._f.matter); this._saveFilters(); this._render(); });
-    q("#cm").classList.toggle("on", this._f.matter !== false);
     on("#cr", () => {
       this._f.radial = !this._f.radial; q("#cr").classList.toggle("on", this._f.radial); this._saveFilters();
       this._fitted = false; this._render();
@@ -916,6 +945,8 @@ class HomeMeshPanel extends HTMLElement {
     var dls = q("#dls");
     if (dls) dls.addEventListener("input", () => this._renderDevList());
     on("#mosm", () => this._loadOsm());
+    on("#mgeo", () => this._geoCycle());
+    on("#mhasync", () => { if (this._map) { var n = this._map.syncFromHa(); this._status2(n + " Geräte folgen wieder ihrem Home-Assistant-Bereich"); this._renderDevList(); } });
     on("#mosmx", () => { if (this._map && window.confirm("OSM-Umriss und Umgebung entfernen?")) { this._map.clearBuilding(); this._osmInfo(); } });
     on("#mrst", () => { if (window.confirm("Räume, Etagen, Wände und Geräte-Positionen zurücksetzen? (OSM-Umriss bleibt)") && this._map) this._map.resetLayout(); });
     var mw = q("#mw");
@@ -996,7 +1027,6 @@ class HomeMeshPanel extends HTMLElement {
     <span class="sep"></span>
     ${chips}
     <button class="chip" id="cu">Unbekannte BLE</button>
-    <button class="chip on" id="cm" title="Matter-Ger&auml;te ein-/ausblenden (Matter l&auml;uft &uuml;ber WLAN, Thread oder LAN)"><span class="cd" style="background:#fdd835"></span>Matter</button>
     <button class="chip" id="cr" title="Ringlayout: Master innen, Router mittig, Endger&auml;te au&szlig;en (wie die HA-Visualisierungen)">Ringlayout</button>
     <button class="chip" id="cq" title="Messwert in der Mitte jeder Verbindung anzeigen: LQI (Zigbee/Thread), RSSI (Bluetooth), Verbindungsrate (WLAN/LAN)">Qualit&auml;tswerte</button>
     <button class="chip on" id="zscan" title="ZHA-Nachbartabellen neu einlesen (wie in der ZHA-Visualisierung)" style="opacity:1">ZHA-Scan</button>
@@ -1005,6 +1035,7 @@ class HomeMeshPanel extends HTMLElement {
   <div class="fb" id="mb" style="display:none">
     <label style="font-size:12px">Etage <select id="mf"><option value="all">Alle Etagen</option></select></label>
     <button class="chip on" id="mv" style="opacity:1">Draufsicht</button>
+    <button class="chip" id="mgeo" title="Echte Karte unter dem Grundriss: aus → Stra&szlig;enkarte (OpenStreetMap) → Satellit (Esri)">Karte: aus</button>
     <button class="chip" id="me" title="R&auml;ume, Etagen und Ger&auml;te per Drag &amp; Drop verschieben und skalieren">Bearbeiten</button>
     <span id="mtools" style="display:none;align-items:center;gap:6px;flex-wrap:wrap">
       <span class="sep"></span>
@@ -1015,6 +1046,7 @@ class HomeMeshPanel extends HTMLElement {
       <button class="chip" id="mdl">Ger&auml;teliste</button>
       <button class="chip" id="mosm" title="Geb&auml;udeumriss aus OpenStreetMap (nach Best&auml;tigung)">OSM-Umriss laden</button>
       <button class="chip" id="mosmx" style="display:none">Umriss entfernen</button>
+      <button class="chip" id="mhasync" title="Alle Ger&auml;te ohne bewusst gesetzte Etage zur&uuml;ck in ihren Home-Assistant-Bereich legen">Zuordnung aus HA</button>
       <button class="chip" id="mrst">Layout zur&uuml;cksetzen</button>
     </span>
     <span id="mhint" style="font-size:11.5px;color:var(--secondary-text-color)">Ziehen = drehen, Rechtsklick = verschieben, Mausrad = zoomen</span>
@@ -1022,7 +1054,7 @@ class HomeMeshPanel extends HTMLElement {
   <div id="gw">
     <div id="mw" style="display:none;position:absolute;inset:0"></div>
     <div id="dl"><input id="dls" type="search" placeholder="Ger&auml;t suchen…"><div id="dll"></div></div>
-    <div id="attr">&copy; OpenStreetMap-Mitwirkende (ODbL)</div>
+    <div id="attr"></div>
     <div id="sel"></div>
     <div id="lo">Lade Netzwerkdaten…</div>
     <div id="tt"></div>

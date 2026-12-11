@@ -13,6 +13,7 @@ ein anderes Python-Paket, ist weiterhin ein Neustart nötig. Das Browser-Fronten
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import logging
 import sys
@@ -49,7 +50,16 @@ def purge_caches(hass: HomeAssistant) -> int:
 
 
 async def async_hot_reload(hass: HomeAssistant) -> bool:
-    """Alle Einträge entladen, Code neu importieren, Einträge neu einrichten."""
+    """Alle Einträge entladen, Code neu importieren, Einträge neu einrichten (nie zwei gleichzeitig)."""
+    lock = hass.data.setdefault(f"{DOMAIN}_reload_lock", asyncio.Lock())
+    if lock.locked():
+        _LOGGER.debug("Neuladen läuft bereits")
+        return False
+    async with lock:
+        return await _hot_reload(hass)
+
+
+async def _hot_reload(hass: HomeAssistant) -> bool:
     from homeassistant import loader
 
     entries = list(hass.config_entries.async_entries(DOMAIN))

@@ -43,7 +43,7 @@ def _points(raw: Any, limit: int = MAX_POINTS) -> list[list[float]]:
 
 def sanitize(raw: Any) -> dict:
     """Nur bekannte Felder und Zahlen im erlaubten Bereich übernehmen."""
-    out: dict = {"rooms": {}, "nodes": {}, "floors": {}, "walls": {}, "building": None, "context": [], "gap": None}
+    out: dict = {"rooms": {}, "nodes": {}, "floors": {}, "walls": {}, "building": None, "context": [], "gap": None, "geo": None}
     if not isinstance(raw, dict):
         return out
     rooms = raw.get("rooms")
@@ -67,6 +67,12 @@ def sanitize(raw: Any) -> dict:
             floor = n.get("floor")
             if isinstance(floor, str) and len(floor) <= 128:
                 entry["floor"] = floor
+            # HA-Zuordnung zum Zeitpunkt des Platzierens: ändert sie sich, gilt die Platzierung als veraltet
+            for k in ("fa", "aa"):
+                if isinstance(n.get(k), str) and len(n[k]) <= 128:
+                    entry[k] = n[k]
+            if n.get("pin") is True:
+                entry["pin"] = True               # bewusst auf andere Etage gelegt
             out["nodes"][key] = entry
     floors = raw.get("floors")
     if isinstance(floors, dict):
@@ -104,6 +110,13 @@ def sanitize(raw: Any) -> dict:
             pts = _points(poly, 200)
             if len(pts) >= 3:
                 out["context"].append(pts)
+    geo = raw.get("geo")
+    if isinstance(geo, dict):
+        lat, lon, ox, oz = (_num(geo.get(k)) for k in ("lat", "lon", "ox", "oz"))
+        style = geo.get("style")
+        if lat is not None and lon is not None and -90 <= lat <= 90 and -180 <= lon <= 180:
+            out["geo"] = {"lat": round(lat, 6), "lon": round(lon, 6), "ox": round(ox or 0, 2), "oz": round(oz or 0, 2),
+                          "style": style if style in ("off", "osm", "sat") else "off"}
     gap = _num(raw.get("gap"))
     if gap is not None and 2 <= gap <= 40:
         out["gap"] = gap

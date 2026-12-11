@@ -86,7 +86,7 @@ class Graph:
             node = self.nodes[node_id] = {
                 "id": node_id, "name": node_id, "role": "client", "networks": [],
                 "active": True, "ip": "", "mac": "", "model": "", "manufacturer": "",
-                "area": "", "ha_device_id": None, "details": {}, "sub_roles": [],
+                "area": "", "ha_device_id": None, "ha_device_ids": [], "details": {}, "sub_roles": [],
             }
             fields.setdefault("name", node_id)
         for net in networks or []:
@@ -102,6 +102,8 @@ class Graph:
             node[key] = value
         if node.get("ha_device_id"):
             self._by_ha.setdefault(node["ha_device_id"], node["id"])
+            if node["ha_device_id"] not in node["ha_device_ids"]:
+                node["ha_device_ids"].append(node["ha_device_id"])
         return node
 
     def add_sub_role(self, node_id: str | None, sub_role: str) -> None:
@@ -167,8 +169,13 @@ class Graph:
         kn["details"].setdefault("merged", [])
         kn["details"]["merged"].append(f"{dn['name']} ({d.split(':')[0]}) – {reason}" if reason else dn["name"])
         kn["active"] = bool(kn.get("active", True) or dn.get("active", True))
-        if kn.get("ha_device_id"):
-            self._by_ha[kn["ha_device_id"]] = k
+        for did in dn.get("ha_device_ids", []):
+            if did not in kn["ha_device_ids"]:
+                kn["ha_device_ids"].append(did)
+        if kn.get("ha_device_id") and kn["ha_device_id"] not in kn["ha_device_ids"]:
+            kn["ha_device_ids"].append(kn["ha_device_id"])
+        for did in kn["ha_device_ids"]:
+            self._by_ha[did] = k
         for key, tgt in list(self._alias.items()):
             if tgt == d:
                 self._alias[key] = k
@@ -251,12 +258,56 @@ class HaIndex:
                 if host:
                     self.by_host.setdefault(host.lower(), dev.id)
 
+        self._tokens = self._collect_device_tokens(hass)
+
         # device_tracker liefern IP ↔ MAC (z.B. AVM FRITZ!Box Tools, Nmap, …)
         for state in hass.states.async_all("device_tracker"):
             ip = state.attributes.get("ip")
             mac = norm_mac(state.attributes.get("mac"))
             if ip and mac:
                 self.ip_to_mac.setdefault(str(ip), mac)
+
+    def _collect_device_tokens(self, hass: HomeAssistant) -> dict[str, dict[str, set]]:
+        """Alles, woran sich ein HA-Gerät im Netzwerk erkennen lässt: MACs, IPs, Hostnamen.
+
+        Quellen: Geräte-Verbindungen (MAC, Bluetooth), Identifier, die wie eine MAC aussehen
+        (Shelly, HomeKit-Pairing-ID), Konfigurations-URL und der Host aller Config-Einträge
+        des Geräts (ESPHome, Shelly, HomeKit-Accessory-IP …).
+        """
+        out: dict[str, dict[str, set]] = {}
+        entry_hosts: dict[str, list[str]] = {}
+        for entry in hass.config_entries.async_entries():
+            hosts = _entry_hosts(entry.data)
+            if not hosts:
+                continue
+            devs = dr.async_entries_for_config_entry(self.dev_reg, entry.entry_id)
+            main = [d for d in devs if d.via_device_id is None] or devs
+            if len(main) == 1:                      # Hub-Einträge (Hue, Matter-Server …) nicht auf Kinder verteilen
+                entry_hosts.setdefault(main[0].id, []).extend(hosts)
+        for dev in self.dev_reg.devices.values():
+            t = {"mac": set(), "ip": set(), "host": set(), "net_mac": set()}
+            for ctype, cval in dev.connections:
+                m = norm_mac(cval)
+                if len(m) == 12:
+                    t["mac"].add(m)
+                    if ctype == dr.CONNECTION_NETWORK_MAC:
+                        t["net_mac"].add(m)
+            for _dom, ident in dev.identifiers:
+                if isinstance(ident, str) and _MAC_RE.match(ident.strip()):
+                    t["mac"].add(norm_mac(ident))
+            hosts = list(entry_hosts.get(dev.id, []))
+            url = getattr(dev, "configuration_url", None)
+            if url:
+                h = urlparse(str(url)).hostname
+                if h:
+                    hosts.append(h)
+            for h in hosts:
+                _add_host(t, h)
+            out[dev.id] = t
+        return out
+
+    def tokens_for_device(self, device_id: str | None) -> dict[str, set]:
+        return self._tokens.get(device_id or "", {"mac": set(), "ip": set(), "host": set(), "net_mac": set()})
 
     def device(self, device_id: str | None) -> dr.DeviceEntry | None:
         return self.dev_reg.async_get(device_id) if device_id else None
@@ -285,6 +336,50 @@ class HaIndex:
             if key and key.lower() in self.by_host:
                 return self.by_host[key.lower()]
         return None
+
+
+_MAC_RE = re.compile(r"^([0-9a-fA-F]{2}[:\-]?){5}[0-9a-fA-F]{2}$")
+
+
+def is_ipv4(value: str) -> bool:
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address(value.strip())
+    except ValueError:
+        return False
+    return ip.version == 4 and not (ip.is_loopback or ip.is_unspecified or ip.is_link_local)
+
+
+def _add_host(tokens: dict[str, set], host: str) -> None:
+    host = str(host or "").strip().strip("[]")
+    if not host:
+        return
+    if is_ipv4(host):
+        tokens["ip"].add(host)
+    elif ":" not in host:
+        key = norm_name(host)
+        if len(key) >= 4:
+            tokens["host"].add(key)
+
+
+def _entry_hosts(data: Any) -> list[str]:
+    """Alle Host-/IP-Angaben eines Config-Eintrags (inkl. HomeKit-Accessory-IPs)."""
+    if not isinstance(data, Mapping):
+        return []
+    out: list[str] = []
+    for key in ("host", "ip_address", "ip", "hostname", "url", "base_url", "AccessoryIP", "AccessoryIPs",
+                "address", "addresses", "device_ip", "local_ip"):
+        val = data.get(key)
+        vals = val if isinstance(val, (list, tuple)) else [val]
+        for v in vals:
+            if isinstance(v, str) and v:
+                if "://" in v:
+                    v = urlparse(v).hostname or ""
+                elif v.count(":") == 1:
+                    v = v.split(":")[0]
+                if v:
+                    out.append(v)
+    return out
 
 
 def _entry_host(data: Any) -> str:
@@ -554,6 +649,13 @@ def add_bluetooth(hass: HomeAssistant, graph: Graph, idx: HaIndex, ha_id: str) -
         hearers = sorted(heard.get(addr) or [(scanner_ids.get(norm_mac(si.source)), _num(si.rssi), None)],
                          key=lambda h: h[1] if h[1] is not None else -200, reverse=True)
         hearers = [h for h in hearers if h[0]]
+        if not hearers:
+            # Scanner nicht in der Geräteliste des Adapters: über die Quelle des letzten Advertisements zuordnen
+            src = norm_mac(si.source)
+            sk = (scanner_ids.get(src) or graph.node_for_ha(idx.by_bt.get(src) or idx.by_mac.get(src))
+                  or graph.resolve("mac:" + src))
+            if sk:
+                hearers = [(sk, _num(si.rssi), None)]
         best = hearers[0][1] if hearers else _num(si.rssi)
         companies = [BLE_COMPANIES.get(k, f"0x{k:04X}") for k in (getattr(si, "manufacturer_data", None) or {})]
         try:
@@ -873,100 +975,6 @@ def _num(value: Any) -> int | None:
         return None
 
 
-def _mac_int(value: Any) -> int | None:
-    h = norm_mac(value)
-    return int(h, 16) if len(h) == 12 else None
-
-
-def _keep_score(node: dict) -> int:
-    nets = set(node["networks"])
-    score = 4 * bool(nets & {NET_WIFI, NET_LAN}) + 2 * (node["role"] in ("master", "repeater", "ha", "client"))
-    score += 1 * (node["id"].split(":")[0] not in ("ble", "th", "mt", "zb", "bt"))
-    return score
-
-
-def unify_nodes(graph: Graph, idx: HaIndex) -> int:
-    """Nachlauf: dasselbe physische Gerät in mehreren Netzen zu EINEM Knoten vereinen.
-
-    1. gleiche HA-Geräte-ID
-    2. alle MAC-/Bluetooth-Verbindungen eines HA-Geräts (WLAN-MAC ↔ BT-Adresse)
-    3. Bluetooth-Adresse direkt neben der WLAN-MAC (ESP32: BT = WLAN + 2), eindeutig
-    4. identischer Gerätename zwischen BLE-Endgerät und WLAN/LAN-Client, eindeutig
-    """
-    before = len(graph.merge_log)
-
-    def pair(a: str, b: str, reason: str) -> None:
-        ra, rb = graph.resolve(a), graph.resolve(b)
-        if not ra or not rb or ra == rb:
-            return
-        keep, drop = (ra, rb) if _keep_score(graph.nodes[ra]) >= _keep_score(graph.nodes[rb]) else (rb, ra)
-        graph.merge_nodes(keep, drop, reason)
-
-    # 1 + 2: Home-Assistant-Geräteregistry
-    by_dev: dict[str, list[str]] = {}
-    for n in graph.nodes.values():
-        if n.get("ha_device_id"):
-            by_dev.setdefault(n["ha_device_id"], []).append(n["id"])
-    for ids in by_dev.values():
-        for other in ids[1:]:
-            pair(ids[0], other, "gleiches Gerät in Home Assistant")
-    for dev_id in list(by_dev):
-        dev = idx.device(dev_id)
-        node_id = graph.node_for_ha(dev_id)
-        if not dev or not node_id:
-            continue
-        for _ctype, cval in dev.connections:
-            m = norm_mac(cval)
-            for prefix in ("mac:", "ble:", "bt:"):
-                other = graph.resolve(prefix + m)
-                if other and graph.resolve(node_id) != other:
-                    pair(node_id, other, "MAC/Bluetooth-Adresse laut Home-Assistant-Geräteregistry")
-
-    # 3: Bluetooth-Adresse neben der WLAN-MAC
-    ble_only = [n for n in graph.nodes.values()
-                if n["role"] == "ble" and set(n["networks"]) <= {NET_BLE} and n.get("mac")]
-    ip_nodes = [n for n in graph.nodes.values()
-                if set(n["networks"]) & {NET_WIFI, NET_LAN} and n.get("mac") and n["role"] != "ha"]
-    cand: dict[str, list[str]] = {}
-    for b in ble_only:
-        bi = _mac_int(b["mac"])
-        if bi is None:
-            continue
-        for w in ip_nodes:
-            wi = _mac_int(w["mac"])
-            if wi is not None and wi >> 24 == bi >> 24 and 0 < abs(wi - bi) <= 4:
-                cand.setdefault(b["id"], []).append(w["id"])
-    taken: dict[str, int] = {}
-    for ws in cand.values():
-        for w in ws:
-            taken[w] = taken.get(w, 0) + 1
-    for bid, ws in cand.items():
-        if len(ws) == 1 and taken[ws[0]] == 1:
-            pair(ws[0], bid, "Bluetooth-Adresse liegt direkt neben der WLAN-MAC")
-
-    # 4: gleicher Name
-    ble_only = [n for n in graph.nodes.values()
-                if n["role"] == "ble" and set(n["networks"]) <= {NET_BLE}]
-    ip_nodes = [n for n in graph.nodes.values()
-                if set(n["networks"]) & {NET_WIFI, NET_LAN} and n["role"] not in ("ha", "master")]
-    by_name: dict[str, list[str]] = {}
-    for n in ip_nodes:
-        for nm in (n["name"], n["details"].get("ha_name")):
-            k = norm_name(nm)
-            if len(k) >= 4:
-                by_name.setdefault(k, []).append(n["id"])
-    ble_names: dict[str, list[str]] = {}
-    for b in ble_only:
-        k = norm_name(b["name"])
-        if len(k) >= 4 and not k == norm_name(b.get("mac")):
-            ble_names.setdefault(k, []).append(b["id"])
-    for k, bids in ble_names.items():
-        wids = set(by_name.get(k, []))
-        if len(bids) == 1 and len(wids) == 1:
-            pair(next(iter(wids)), bids[0], "gleicher Gerätename")
-    return len(graph.merge_log) - before
-
-
 async def _read_arp(hass: HomeAssistant) -> dict[str, str]:
     """IP→MAC aus der ARP-Tabelle des HA-Hosts (nur lokales Subnetz, sonst leer)."""
     def _read() -> dict[str, str]:
@@ -1021,15 +1029,22 @@ async def build_graph(hass: HomeAssistant, fritz: dict | None, fritz_status: str
             _LOGGER.warning("Quelle %s konnte nicht gelesen werden: %s", name, exc, exc_info=True)
             sources[name] = f"Fehler: {exc}"
 
+    from .identity import add_registry_devices, connect_orphans, resolve_identities
+    identity: dict[str, Any] = {}
     try:
-        merged_n = unify_nodes(graph, idx)
-        if merged_n:
-            sources["zusammenführung"] = f"{merged_n} Geräte aus mehreren Netzen vereint"
+        identity = resolve_identities(graph, idx)
+        if identity["merged"]:
+            sources["zusammenführung"] = f"{identity['merged']} Geräte aus mehreren Netzen vereint"
+        n_reg = add_registry_devices(graph, idx, master_id, ha_id)
+        if n_reg:
+            sources["ha_geräteliste"] = f"{n_reg} Netzwerkgeräte nur in HA gefunden"
+        identity["verbunden"] = connect_orphans(graph, ha_id, master_id)
     except Exception as exc:  # noqa: BLE001
         _LOGGER.warning("Geräte-Zusammenführung fehlgeschlagen: %s", exc, exc_info=True)
 
     result = graph.as_dict()
     result["merges"] = graph.merge_log
+    result["identity"] = identity
     result["sources"] = sources
     try:
         result.update(add_spatial(hass, graph))
@@ -1046,7 +1061,8 @@ def add_spatial(hass: HomeAssistant, graph: Graph) -> dict:
     dev_reg = dr.async_get(hass)
     areas = {a.id: a for a in area_reg.async_list_areas()}
     for node in graph.nodes.values():
-        dev = dev_reg.async_get(node["ha_device_id"]) if node.get("ha_device_id") else None
+        devs = [d for d in (dev_reg.async_get(i) for i in (node.get("ha_device_ids") or [node.get("ha_device_id")]) if i) if d]
+        dev = next((d for d in devs if d.area_id), devs[0] if devs else None)   # Gerät mit Bereich bevorzugen
         area = areas.get(dev.area_id) if dev and dev.area_id else None
         node["area_id"] = area.id if area else ""
         node["floor_id"] = (area.floor_id or "") if area else ""
