@@ -1,5 +1,5 @@
 /**
- * Räumliche Karte (2D-Draufsicht / drehbares 3D) für Fritz Mesh Viz.
+ * Räumliche Karte (2D-Draufsicht / drehbares 3D) für Home Mesh.
  * Etagen und Bereiche stammen aus Home Assistant; Räume und Geräte lassen sich im
  * Bearbeiten-Modus per Drag & Drop verschieben. Gespeichert wird über den Aufrufer
  * (cb.onChange). Kein ?. / ?? – läuft auch in älteren Browsern.
@@ -519,7 +519,49 @@
     this._lines.frustumCulled = false;
     this._lines.renderOrder = 2;
     this.world.add(this._lines);
+    this._buildBadges();
     this._updateLinks();
+  };
+
+  // Messwert-Badge in der Linienmitte (LQI / RSSI / Mbit/s) – als CSS2D-Label, höchstens 250 Stück
+  P._buildBadges = function () {
+    var self = this, cb = this.cb;
+    (this._badges || []).forEach(function (b) { self.world.remove(b.obj); });
+    this._badges = [];
+    if (!cb.metric) return;
+    this._linkList.forEach(function (it, i) {
+      if (self._badges.length >= 250) return;
+      var m = cb.metric(it.l);
+      if (!m) return;
+      var d = document.createElement("div");
+      d.style.cssText = "display:flex;align-items:center;gap:4px;padding:1px 6px 1px 4px;border-radius:9px;font:600 10px Roboto,sans-serif;"
+        + "white-space:nowrap;pointer-events:none;background:var(--card-background-color,#fff);color:var(--primary-text-color,#333);"
+        + "border:1.5px solid " + cb.keyColor(cb.linkKey(it.l)) + ";box-shadow:0 1px 2px rgba(0,0,0,.25);";
+      var dot = document.createElement("span");
+      dot.style.cssText = "width:7px;height:7px;border-radius:50%;background:" + cb.dotColor(m.q) + ";";
+      var t = document.createElement("span"); t.textContent = m.text;
+      d.appendChild(dot); d.appendChild(t);
+      var obj = new self.F.CSS2DObject(d);
+      self.world.add(obj);
+      self._badges.push({ obj: obj, idx: i, it: it });
+    });
+    this.setBadges(cb.showBadges ? cb.showBadges() : true);
+  };
+
+  P.setBadges = function (on) {
+    this._badgesOn = on !== false;
+    this._applyBadgeVisibility();
+  };
+
+  P._applyBadgeVisibility = function () {
+    var sel = this.floorSel, self = this;
+    // Bei „Alle Etagen“ und vielen Verbindungen wird es unleserlich → nur mit gewählter Etage anzeigen
+    var crowded = sel === "all" && (this._badges || []).length > 40;
+    (this._badges || []).forEach(function (b) {
+      var vis = self._badgesOn !== false && !crowded && (sel === "all" || (self.pos[b.it.s].floor === sel && self.pos[b.it.t].floor === sel));
+      b.obj.visible = vis;
+      b.obj.element.style.display = vis ? "" : "none";
+    });
   };
 
   P._updateLinks = function () {
@@ -532,6 +574,12 @@
       var h = 0.55;
       arr[i * 6] = a.x + ox; arr[i * 6 + 1] = a.y + h; arr[i * 6 + 2] = a.z + oz;
       arr[i * 6 + 3] = b.x + ox; arr[i * 6 + 4] = b.y + h; arr[i * 6 + 5] = b.z + oz;
+    });
+    (this._badges || []).forEach(function (bg) {
+      var it = bg.it, a = self.pos[it.s], b = self.pos[it.t];
+      var dx = b.x - a.x, dz = b.z - a.z, len = Math.sqrt(dx * dx + dz * dz) || 1;
+      var off = (it.bi - (it.bt - 1) / 2) * 0.14;
+      bg.obj.position.set((a.x + b.x) / 2 - dz / len * off, (a.y + b.y) / 2 + 0.55, (a.z + b.z) / 2 + dx / len * off);
     });
     this._lines.geometry.attributes.position.needsUpdate = true;
     this._lines.geometry.computeBoundingSphere();
@@ -551,6 +599,7 @@
       });
       this._lines.geometry.attributes.color.needsUpdate = true;
     }
+    this._applyBadgeVisibility();
   };
 
   // ── Kamera ────────────────────────────────────────────────────────────────

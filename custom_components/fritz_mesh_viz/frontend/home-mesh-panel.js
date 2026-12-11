@@ -1,10 +1,10 @@
 /**
- * Netzwerk-Übersicht für Home Assistant
+ * Home Mesh für Home Assistant
  * Fritz!Box-Mesh (WLAN/LAN) + Zigbee (ZHA) + Bluetooth + Matter/Thread in einer Ansicht.
  * Kein ?. / ?? – läuft auch in älteren Browsern / Companion-Apps.
  */
 
-var STATIC_BASE = "/fritz_mesh_viz_static";
+var STATIC_BASE = "/home_mesh_static";
 
 // Filter-Schlüssel → Darstellung
 var KEYS = {
@@ -144,31 +144,32 @@ function loadScript(src) {
     document.head.appendChild(s);
   });
 }
-function linkAlpha(l) {
-  if (l.assumed) return 0.35;
-  if (l.net === "ble" && l.rssi != null) return 0.3 + 0.6 * Math.max(0, Math.min(1, (l.rssi + 100) / 60));
-  if (l.lqi != null && (l.net === "zigbee" || l.net === "thread")) return 0.25 + 0.65 * Math.min(1, l.lqi / 255);
-  return 0.8;
-}
-// Wie die HA-Visualisierungen: LQI > 200 / > 100 → dick/mittel; RSSI > -33 / > -66
-function qualWidth(l) {
-  if (l.net === "ble" && l.rssi != null) return l.rssi > -33 ? 3 : l.rssi > -66 ? 2 : 1;
-  if ((l.net === "zigbee" || l.net === "thread") && l.lqi != null) return l.lqi > 200 ? 3 : l.lqi > 100 ? 2 : 1;
+function linkAlpha(l) { return l.assumed ? 0.35 : 0.8; }
+// Messwert einer Verbindung für das Badge in der Linienmitte: Text + Qualität 0..1 (nur für den Statuspunkt)
+function linkMetric(l) {
+  if (l.assumed && l.lqi == null && l.rssi == null) return null;
+  var q;
+  if ((l.net === "zigbee" || l.net === "thread") && l.lqi != null) {
+    q = Math.min(1, l.lqi / 255);
+    return { text: "LQI " + l.lqi, q: q, tip: "Link Quality Indicator " + l.lqi + " / 255 (" + Math.round(q * 100) + " %)" };
+  }
+  if (l.rssi != null && (l.net === "ble" || l.net === "zigbee" || l.net === "thread")) {
+    q = Math.max(0, Math.min(1, (l.rssi + 95) / 55));
+    return { text: l.rssi + " dBm", q: q, tip: "RSSI " + l.rssi + " dBm" };
+  }
+  if (l.net === "wifi" || l.net === "lan") {
+    var v = Math.max(l.speed_rx || 0, l.speed_tx || 0);
+    if (!v) return null;
+    q = l.net === "lan" ? (v >= 1000 ? 1 : v >= 100 ? 0.6 : 0.3) : (v >= 600 ? 1 : v >= 200 ? 0.7 : v >= 60 ? 0.45 : 0.2);
+    return { text: v + " Mbit/s", q: q, tip: "Verbindungsrate ↓" + (l.speed_rx || 0) + " / ↑" + (l.speed_tx || 0) + " Mbit/s" };
+  }
   return null;
 }
-var RSSI_RAMP = [[-70, "#4caf50"], [-75, "#8bc34a"], [-80, "#ffeb3b"], [-85, "#ffc107"], [-90, "#ff9800"], [-95, "#ff5722"]];
-function qualColor(l) {
-  var v = null;
-  if (l.net === "ble" && l.rssi != null) v = l.rssi;
-  else if (l.lqi != null && (l.net === "zigbee" || l.net === "thread")) v = -100 + Math.min(255, l.lqi) / 255 * 70;   // LQI 0..255 → ca. -100..-30 dBm
-  if (v == null) return null;
-  for (var i = 0; i < RSSI_RAMP.length; i++) if (v > RSSI_RAMP[i][0]) return RSSI_RAMP[i][1];
-  return "#f44336";
-}
+function qualDot(q) { return q >= 0.66 ? "#43a047" : q >= 0.4 ? "#fdd835" : q >= 0.2 ? "#fb8c00" : "#e53935"; }
 function loadMapLibs() {
   if (window.FmvMap && window.FMV_THREE) return Promise.resolve();
   return loadScript(STATIC_BASE + "/three-fmv.min.js").then(function () {
-    return loadScript(STATIC_BASE + "/fritz-mesh-map.js");
+    return loadScript(STATIC_BASE + "/home-mesh-map.js");
   });
 }
 function loadD3() {
@@ -179,14 +180,14 @@ function loadD3() {
   });
 }
 
-class FritzMeshPanel extends HTMLElement {
+class HomeMeshPanel extends HTMLElement {
   constructor() {
     super();
     this._hass = null; this._data = null; this._sim = null; this._timer = null;
     this._ready = false; this._svg = null; this._g = null; this._zoom = null;
     this._lg = null; this._ng = null; this._savedT = null; this._fitted = false;
     this._nd = []; this._ld = []; this._pos = {}; this._narrow = false; this._search = "";
-    this._f = { activeOnly: false, unknownBle: false, quality: false, matter: true, radial: false };
+    this._f = { activeOnly: false, unknownBle: false, badges: true, matter: true, radial: false };
     this._tool = "move"; this._mode = "graph"; this._map = null; this._layout = null; this._floorSel = "all"; this._view = "3d"; this._edit = false;
     var self = this;
     CHIPS.forEach(function (k) { self._f[k] = true; });
@@ -283,13 +284,14 @@ class FritzMeshPanel extends HTMLElement {
     var zoom = d3.zoom().scaleExtent([0.05, 8]).on("zoom", ev => {
       g.attr("transform", ev.transform);
       this._savedT = ev.transform;
-      this._labelVis();
+      this._labelVis(); this._badgeVis();
     });
     svg.call(zoom).on("dblclick.zoom", null);
     svg.on("dblclick", () => this._fitNow());
     svg.on("click", () => this._undim());
     this._svg = svg; this._g = g; this._zoom = zoom;
     this._lg = g.append("g");
+    this._bg = g.append("g");
     this._ng = g.append("g");
   }
 
@@ -383,8 +385,8 @@ class FritzMeshPanel extends HTMLElement {
     var lSel = this._lg.selectAll("line").data(ld, d => d._key);
     lSel.exit().remove();
     var allL = lSel.enter().append("line").attr("stroke-linecap", "round").merge(lSel)
-      .attr("stroke", d => (this._f.quality && qualColor(d)) || (KEYS[linkKey(d)] || KEYS.host).color)
-      .attr("stroke-width", d => qualWidth(d) || (d.net === "lan" ? 3 : d.net === "wifi" ? 2.5 : d.net === "host" ? 1.5 : 2))
+      .attr("stroke", d => (KEYS[linkKey(d)] || KEYS.host).color)
+      .attr("stroke-width", d => d.net === "lan" ? 3 : d.net === "wifi" ? 2.5 : d.net === "host" ? 1.5 : 2)
       .attr("stroke-opacity", linkAlpha)
       .attr("stroke-dasharray", d => d.assumed ? "3 5" : d.net === "host" ? "2 4" : d.net === "wifi" ? "8 5" : d.net === "ble" ? "4 3"
         : (d.net === "zigbee" && d.relationship && d.relationship !== "Child" && d.relationship !== "Parent") ? "1 4" : null);
@@ -397,6 +399,26 @@ class FritzMeshPanel extends HTMLElement {
       if (d.band) t += " · " + d.band + " GHz";
       return t;
     });
+
+    // ── Qualitäts-Badges in der Linienmitte ────────────────────────────────
+    var bd = ld.filter(d => linkMetric(d));
+    var bSel = this._bg.selectAll("g.badge").data(bd, d => d._key);
+    bSel.exit().remove();
+    var bEnt = bSel.enter().append("g").attr("class", "badge").attr("pointer-events", "none");
+    bEnt.append("rect").attr("rx", 7).attr("height", 14).attr("y", -7)
+      .attr("fill", "var(--card-background-color,#fff)").attr("stroke-width", 1.2);
+    bEnt.append("circle").attr("r", 3).attr("cy", 0);
+    bEnt.append("text").attr("dominant-baseline", "central").attr("font-size", "9.5px").attr("font-weight", "600")
+      .attr("fill", "var(--primary-text-color)").style("user-select", "none");
+    var allB = bEnt.merge(bSel);
+    allB.each(function (d) {
+      var m = linkMetric(d), w = m.text.length * 5.4 + 18, g = d3.select(this);
+      g.select("rect").attr("x", -w / 2).attr("width", w).attr("stroke", (KEYS[linkKey(d)] || KEYS.host).color);
+      g.select("circle").attr("cx", -w / 2 + 7).attr("fill", qualDot(m.q));
+      g.select("text").attr("x", -w / 2 + 13).text(m.text);
+    });
+    allB.select("title").remove();
+    this._allB = allB;
 
     // ── Knoten ───────────────────────────────────────────────────────────
     var nSel = this._ng.selectAll("g.node").data(nd, d => d.id);
@@ -453,7 +475,7 @@ class FritzMeshPanel extends HTMLElement {
       if (typeof l.source !== "object") l.source = byId[l.source];
       if (typeof l.target !== "object") l.target = byId[l.target];
     });
-    this._labelVis();
+    this._labelVis(); this._badgeVis();
     this._sim.on("tick", () => {
       allL.each(function (d) {
         var sx = d.source.x || 0, sy = d.source.y || 0, tx = d.target.x || 0, ty = d.target.y || 0;
@@ -461,6 +483,12 @@ class FritzMeshPanel extends HTMLElement {
         var off = (d._bi - (d._bt - 1) / 2) * 5;
         var ox = -dy / len * off, oy = dx / len * off;
         d3.select(this).attr("x1", sx + ox).attr("y1", sy + oy).attr("x2", tx + ox).attr("y2", ty + oy);
+      });
+      allB.attr("transform", function (d) {
+        var sx = d.source.x || 0, sy = d.source.y || 0, tx = d.target.x || 0, ty = d.target.y || 0;
+        var dx = tx - sx, dy = ty - sy, len = Math.sqrt(dx * dx + dy * dy) || 1;
+        var off = (d._bi - (d._bt - 1) / 2) * 15;
+        return "translate(" + ((sx + tx) / 2 - dy / len * off) + "," + ((sy + ty) / 2 + dx / len * off) + ")";
       });
       allN.attr("transform", d => "translate(" + (d.x || 0) + "," + (d.y || 0) + ")");
     });
@@ -521,7 +549,8 @@ class FritzMeshPanel extends HTMLElement {
       color: nodeColor, icon: nodeIcon, radius: nodeR,
       isHub: isHub, shape: nodeShape,
       keyColor: k => (KEYS[k] || KEYS.host).color,
-      linkKey: linkKey, linkAlpha: linkAlpha,
+      linkKey: linkKey, linkAlpha: linkAlpha, metric: linkMetric, dotColor: qualDot,
+      showBadges: function () { return self._f.badges !== false; },
       onHover: (ev, d) => self._showTip(ev, d),
       onOut: () => self._hideTip(),
       onClick: d => self._click(d),
@@ -639,6 +668,13 @@ class FritzMeshPanel extends HTMLElement {
       (!many || k >= 0.9 || isHub(d)) ? null : "none");
   }
 
+  _badgeVis() {
+    if (!this._bg) return;
+    var k = this._savedT ? this._savedT.k : 1, n = this._ld ? this._ld.length : 0;
+    var show = this._f.badges !== false && k >= 0.55 && (n <= 120 || k >= 0.9);
+    this._bg.attr("display", show ? null : "none");
+  }
+
   _updateStatus(vis) {
     var all = this._data.nodes || [];
     var src = this._data.sources || {};
@@ -661,6 +697,7 @@ class FritzMeshPanel extends HTMLElement {
     });
     this._ng.selectAll("g.node").attr("opacity", d => conn[d.id] ? 1 : DIM);
     this._lg.selectAll("line").attr("opacity", d => (lsrc(d) === hov.id || ltgt(d) === hov.id) ? 1 : DIM);
+    if (this._bg) this._bg.selectAll("g.badge").attr("opacity", d => (lsrc(d) === hov.id || ltgt(d) === hov.id) ? 1 : DIM);
   }
   _undim() {
     this._hideTip();
@@ -668,6 +705,7 @@ class FritzMeshPanel extends HTMLElement {
     if (this._ng) this._ng.selectAll("g.node").attr("opacity", d =>
       s && (d.name || d.id).toLowerCase().indexOf(s) < 0 ? 0.2 : 1);
     if (this._lg) this._lg.selectAll("line").attr("opacity", 1);
+    if (this._bg) this._bg.selectAll("g.badge").attr("opacity", 1);
   }
 
   _navigate(url) {
@@ -757,6 +795,7 @@ class FritzMeshPanel extends HTMLElement {
       if (det.mdns_host) h += row("mDNS-Host", esc(det.mdns_host));
     }
     if (det.hint) h += row("Hinweis", esc(det.hint));
+    if (det.merged && det.merged.length) h += row("Zusammengef&uuml;hrt", det.merged.map(esc).join("<br>"));
     if (d.active && d.all_bands && d.all_bands.length) {
       h += sec("WLAN / LAN");
       d.all_bands.forEach(b => {
@@ -830,10 +869,11 @@ class FritzMeshPanel extends HTMLElement {
     on("#mg", () => this._setMode("graph"));
     on("#mm", () => this._setMode("map"));
     on("#cq", () => {
-      this._f.quality = !this._f.quality; q("#cq").classList.toggle("on", this._f.quality);
+      this._f.badges = !this._f.badges; q("#cq").classList.toggle("on", this._f.badges);
+      this._badgeVis(); if (this._map) this._map.setBadges(this._f.badges);
       this._saveFilters(); this._render();
     });
-    if (q("#cq")) q("#cq").classList.toggle("on", !!this._f.quality);
+    if (q("#cq")) q("#cq").classList.toggle("on", this._f.badges !== false);
     on("#cm", () => { this._f.matter = !this._f.matter; q("#cm").classList.toggle("on", this._f.matter); this._saveFilters(); this._render(); });
     q("#cm").classList.toggle("on", this._f.matter !== false);
     on("#cr", () => {
@@ -946,7 +986,7 @@ class FritzMeshPanel extends HTMLElement {
 <div class="pr">
   <div class="tb">
     <button class="tbb" id="menu" title="Menü"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg></button>
-    <span class="tt2">Netzwerk-Übersicht</span>
+    <span class="tt2">Home Mesh</span>
     <span class="seg"><button class="tbb on" id="mg">Netz</button><button class="tbb" id="mm">Karte</button></span>
     <button class="tbb" id="bfit" title="Alles einpassen"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M3 3h6v2H5v4H3V3zm12 0h6v6h-2V5h-4V3zM3 15h2v4h4v2H3v-6zm16 4h-4v2h6v-6h-2v4z"/></svg><span class="bl">Einpassen</span></button>
     <button class="tbb" id="br" title="Neu laden"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M17.65 6.35A7.96 7.96 0 0012 4c-4.42 0-8 3.58-8 8s3.58 8 8 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0112 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg><span class="bl">Aktualisieren</span></button>
@@ -958,7 +998,7 @@ class FritzMeshPanel extends HTMLElement {
     <button class="chip" id="cu">Unbekannte BLE</button>
     <button class="chip on" id="cm" title="Matter-Ger&auml;te ein-/ausblenden (Matter l&auml;uft &uuml;ber WLAN, Thread oder LAN)"><span class="cd" style="background:#fdd835"></span>Matter</button>
     <button class="chip" id="cr" title="Ringlayout: Master innen, Router mittig, Endger&auml;te au&szlig;en (wie die HA-Visualisierungen)">Ringlayout</button>
-    <button class="chip" id="cq" title="Zigbee/Bluetooth-Verbindungen nach Signalqualit&auml;t einf&auml;rben (wie in der HA-Visualisierung)">Signalqualit&auml;t</button>
+    <button class="chip" id="cq" title="Messwert in der Mitte jeder Verbindung anzeigen: LQI (Zigbee/Thread), RSSI (Bluetooth), Verbindungsrate (WLAN/LAN)">Qualit&auml;tswerte</button>
     <button class="chip on" id="zscan" title="ZHA-Nachbartabellen neu einlesen (wie in der ZHA-Visualisierung)" style="opacity:1">ZHA-Scan</button>
     <input id="search" type="search" placeholder="Suchen…">
   </div>
@@ -992,6 +1032,6 @@ class FritzMeshPanel extends HTMLElement {
   }
 }
 
-if (!customElements.get("fritz-mesh-visualization")) {
-  customElements.define("fritz-mesh-visualization", FritzMeshPanel);
+if (!customElements.get("home-mesh-panel")) {
+  customElements.define("home-mesh-panel", HomeMeshPanel);
 }

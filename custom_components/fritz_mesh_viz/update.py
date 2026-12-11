@@ -3,7 +3,8 @@
 Prüft alle 30 Minuten das neueste GitHub-Release. Ist es neuer als die
 installierte Version, erscheint ein Update samt Release-Notes; „Installieren“
 lädt die Dateien und legt sie nach ``custom_components/fritz_mesh_viz``.
-Danach ist ein Neustart von Home Assistant nötig.
+Danach wird der Integrationscode ohne Neustart neu geladen (hotreload.py);
+schlägt das fehl, erscheint ein Hinweis zum Neustart.
 
 Wird die Integration zusätzlich über HACS verwaltet, zeigt HACS ebenfalls ein
 Update an – beide Wege liefern dieselben Dateien.
@@ -11,6 +12,7 @@ Update an – beide Wege liefern dieselben Dateien.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 import shutil
@@ -19,7 +21,6 @@ from datetime import timedelta
 from pathlib import Path
 
 from awesomeversion import AwesomeVersion, AwesomeVersionException
-from homeassistant.components import persistent_notification
 from homeassistant.components.update import UpdateEntity, UpdateEntityFeature
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -28,6 +29,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN, GITHUB_REPO, VERSION
+from .hotreload import async_hot_reload
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -40,7 +42,7 @@ MAX_ZIP_BYTES = 20 * 1024 * 1024
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry,
                             async_add_entities: AddEntitiesCallback) -> None:
-    async_add_entities([FritzMeshVizUpdate(entry)], True)
+    async_add_entities([HomeMeshUpdate(entry)], True)
 
 
 def _newer(latest: str, installed: str) -> bool:
@@ -87,10 +89,10 @@ def _install_zip(data: bytes, target: Path, expect_version: str) -> None:
     shutil.rmtree(backup, ignore_errors=True)
 
 
-class FritzMeshVizUpdate(UpdateEntity):
+class HomeMeshUpdate(UpdateEntity):
     _attr_has_entity_name = True
     _attr_name = "Update"
-    _attr_title = "Fritz!Box Mesh Visualization"
+    _attr_title = "Home Mesh"
     _attr_supported_features = UpdateEntityFeature.INSTALL | UpdateEntityFeature.RELEASE_NOTES
     _attr_should_poll = True
 
@@ -102,7 +104,7 @@ class FritzMeshVizUpdate(UpdateEntity):
         self._zip_url = ""
         self._notes = ""
         self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, entry.entry_id)}, name="Fritz!Box Mesh Visualization",
+            identifiers={(DOMAIN, entry.entry_id)}, name="Home Mesh",
             manufacturer="uTZFu", entry_type=None)
 
     async def async_update(self) -> None:
@@ -143,8 +145,10 @@ class FritzMeshVizUpdate(UpdateEntity):
         target = Path(self.hass.config.path("custom_components", DOMAIN))
         expect = self._attr_latest_version if self._zip_url != MAIN_ZIP else ""
         await self.hass.async_add_executor_job(_install_zip, data, target, expect)
-        persistent_notification.async_create(
-            self.hass,
-            f"Fritz!Box Mesh Visualization {self._attr_latest_version} wurde installiert. "
-            "Bitte Home Assistant neu starten, damit die neue Version aktiv wird.",
-            title="Neustart erforderlich", notification_id=f"{DOMAIN}_restart")
+        # Code im laufenden Betrieb neu laden (Entität wird dabei ersetzt → in eigener Aufgabe, nach Rückkehr)
+        async def _reload() -> None:
+            await asyncio.sleep(1)
+            await async_hot_reload(hass)
+
+        hass = self.hass
+        hass.async_create_background_task(_reload(), f"{DOMAIN}_hot_reload")

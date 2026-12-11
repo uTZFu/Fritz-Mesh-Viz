@@ -1,4 +1,4 @@
-"""Config flow für Fritz!Box Mesh Visualization."""
+"""Config flow für Home Mesh."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ class FritzMeshVizConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_user(self, user_input=None):
         errors = {}
 
-        # Das Panel ist global (/fritz-mesh) – nur eine Instanz zulassen
+        # Das Panel ist global (/home-mesh) – nur eine Instanz zulassen
         if self._async_current_entries():
             return self.async_abort(reason="already_configured")
 

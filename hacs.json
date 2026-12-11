@@ -1,5 +1,5 @@
 {
-  "name": "Fritz!Box Mesh Visualization",
+  "name": "Home Mesh",
   "render_readme": true,
   "homeassistant": "2024.11.0"
 }

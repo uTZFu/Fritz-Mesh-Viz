@@ -1,0 +1,5 @@
+reload_code:
+  name: Code neu laden
+  description: >-
+    Lädt den Integrationscode nach einem Update (z. B. über HACS) neu, ohne Home Assistant
+    neu zu starten. Danach die Browserseite neu laden (F5).

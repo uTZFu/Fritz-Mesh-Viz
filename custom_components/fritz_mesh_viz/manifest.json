@@ -1,6 +1,6 @@
 {
   "domain": "fritz_mesh_viz",
-  "name": "Fritz!Box Mesh Visualization",
+  "name": "Home Mesh",
   "codeowners": ["@uTZFu"],
   "config_flow": true,
   "after_dependencies": ["bluetooth", "matter", "zha"],

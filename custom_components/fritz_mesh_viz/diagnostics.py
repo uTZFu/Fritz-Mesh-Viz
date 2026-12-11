@@ -29,5 +29,8 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigE
         "sources": graph["sources"],
         "nodes_by_role": roles,
         "links": len(graph["links"]),
+        "merges": [{"reason": m["reason"], "from_source": m["drop_id"].split(":")[0],
+                    "into_role": next((n["role"] for n in graph["nodes"] if n["id"] == m["keep_id"]), "")}
+                   for m in graph.get("merges", [])],
         "components": {c: c in hass.config.components for c in ("zha", "bluetooth", "matter", "thread")},
     }

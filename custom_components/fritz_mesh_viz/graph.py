@@ -33,6 +33,7 @@ NET_THREAD = "thread"
 NET_HOST = "host"  # interne Verbindung (USB-Stick, lokaler BT-Adapter, Matter-Server)
 
 MAX_UNKNOWN_BLE = 150
+SUB_ROLE_CANDIDATES = {"ble_master", "ble_proxy", "thread_br", "matter_bridge", "bt_scanner"}
 
 
 def norm_mac(value: Any) -> str:
@@ -58,6 +59,7 @@ class Graph:
         self._alias: dict[str, str] = {}       # beliebiger Schlüssel → Knoten-ID
         self._by_ha: dict[str, str] = {}       # HA device_id → Knoten-ID
         self._link_idx: dict[tuple, dict] = {}
+        self.merge_log: list[dict] = []        # welche Knoten wurden aus welchem Grund vereint
 
     def resolve(self, key: str | None) -> str | None:
         if not key:
@@ -125,10 +127,76 @@ class Graph:
             for k in ("lqi", "rssi"):
                 if fields.get(k) is not None and (old.get(k) is None or fields[k] > old[k]):
                     old[k] = fields[k]
+            if old.get("assumed") and not fields.get("assumed"):
+                old["assumed"] = False
             return
         lnk = {"source": s, "target": t, "net": net, "assumed": False, **fields}
         self._link_idx[key] = lnk
         self.links.append(lnk)
+
+    def merge_nodes(self, keep: str | None, drop: str | None, reason: str = "") -> bool:
+        """Zwei bereits angelegte Knoten zu einem vereinen (Geräte mit mehreren Funkschnittstellen).
+
+        Verbindungen, die vor der Vereinigung angelegt wurden, werden auf den
+        behaltenen Knoten umgebogen und Doppelte zusammengefasst.
+        """
+        k, d = self.resolve(keep), self.resolve(drop)
+        if not k or not d or k == d:
+            return False
+        kn, dn = self.nodes[k], self.nodes[d]
+        for net in dn["networks"]:
+            if net not in kn["networks"]:
+                kn["networks"].append(net)
+        for sub in dn["sub_roles"]:
+            if sub not in kn["sub_roles"]:
+                kn["sub_roles"].append(sub)
+        # Rolle: Spezialrollen (Proxy/Border-Router …) wandern als Zusatzrolle mit
+        if dn["role"] in SUB_ROLE_CANDIDATES and dn["role"] != kn["role"]:
+            if dn["role"] not in kn["sub_roles"]:
+                kn["sub_roles"].append(dn["role"])
+        elif kn["role"] in ("client", "ble") and dn["role"] not in ("client", "ble"):
+            kn["role"] = dn["role"]
+        for field in ("ip", "mac", "model", "manufacturer", "area", "ha_device_id", "band",
+                      "lqi", "rssi", "all_bands", "tx", "rx"):
+            if kn.get(field) in (None, "", [], 0) and dn.get(field) not in (None, "", [], 0):
+                kn[field] = dn[field]
+        if kn.get("name") in (None, "", k) and dn.get("name") not in (None, "", d):
+            kn["name"] = dn["name"]
+        for dk, dv in dn["details"].items():
+            kn["details"].setdefault(dk, dv)
+        kn["details"].setdefault("merged", [])
+        kn["details"]["merged"].append(f"{dn['name']} ({d.split(':')[0]}) – {reason}" if reason else dn["name"])
+        kn["active"] = bool(kn.get("active", True) or dn.get("active", True))
+        if kn.get("ha_device_id"):
+            self._by_ha[kn["ha_device_id"]] = k
+        for key, tgt in list(self._alias.items()):
+            if tgt == d:
+                self._alias[key] = k
+        self._alias[d] = k
+        del self.nodes[d]
+        # Links umbiegen + deduplizieren
+        old_links, self.links, self._link_idx = self.links, [], {}
+        for l in old_links:
+            if l["source"] == d:
+                l["source"] = k
+            if l["target"] == d:
+                l["target"] = k
+            if l["source"] == l["target"]:
+                continue
+            key = (min(l["source"], l["target"]), max(l["source"], l["target"]), l["net"], l.get("band", ""))
+            if key in self._link_idx:
+                old = self._link_idx[key]
+                for q in ("lqi", "rssi", "speed_rx", "speed_tx"):
+                    if l.get(q) is not None and (old.get(q) is None or l[q] > old[q]):
+                        old[q] = l[q]
+                if old.get("assumed") and not l.get("assumed"):
+                    old["assumed"] = False
+                continue
+            self._link_idx[key] = l
+            self.links.append(l)
+        self.merge_log.append({"keep": kn["name"], "drop": dn["name"], "drop_id": d, "keep_id": k,
+                               "reason": reason})
+        return True
 
     def has_link(self, node_id: str, net: str | None = None) -> bool:
         return any(
@@ -174,6 +242,14 @@ class HaIndex:
             main = [d for d in devs if d.via_device_id is None] or devs
             if len(main) == 1:
                 self.by_host.setdefault(host.lower(), main[0].id)
+
+        # Geräte mit Konfigurations-URL (http://192.168.1.50/) → Host/IP
+        for dev in self.dev_reg.devices.values():
+            url = getattr(dev, "configuration_url", None)
+            if url:
+                host = urlparse(str(url)).hostname or ""
+                if host:
+                    self.by_host.setdefault(host.lower(), dev.id)
 
         # device_tracker liefern IP ↔ MAC (z.B. AVM FRITZ!Box Tools, Nmap, …)
         for state in hass.states.async_all("device_tracker"):
@@ -515,11 +591,59 @@ async def read_thread_routers(hass: HomeAssistant) -> list:
     return list(td.async_read_zeroconf_cache(aiozc))
 
 
-def add_thread_routers(graph: Graph, idx: HaIndex, ha_id: str, routers: list) -> str:
+def norm_name(value: Any) -> str:
+    """Namen vergleichbar machen: Kleinbuchstaben, ohne .local/.fritz.box und Sonderzeichen."""
+    text = re.sub(r"\.(local|lan|fritz\.box|home|localdomain)\.?$", "", str(value or "").strip().lower())
+    return re.sub(r"[^a-z0-9]", "", text)
+
+
+def mac_from_ipv6(addr: str) -> str:
+    """MAC aus einer EUI-64-basierten IPv6-Adresse (…xxff:fexx…) ableiten, sonst ''."""
+    import ipaddress
+    try:
+        raw = ipaddress.IPv6Address(addr.split("%")[0]).packed[8:]
+    except ValueError:
+        return ""
+    if raw[3] == 0xFF and raw[4] == 0xFE:
+        return bytes([raw[0] ^ 0x02, raw[1], raw[2], raw[5], raw[6], raw[7]]).hex()
+    return ""
+
+
+def _find_node_for_host(graph: Graph, idx: HaIndex, ips: list[str], macs: list[str], names: list[str]) -> tuple[str | None, str]:
+    """Fritz!Box-/HA-Knoten zu IP, MAC oder Hostname finden. Gibt (Knoten, Grund) zurück."""
+    for addr in ips:
+        t = graph.resolve("ip:" + addr)
+        if t:
+            return t, f"IP {addr}"
+    for addr in ips:
+        mac = idx.ip_to_mac.get(addr)
+        if mac:
+            macs = [mac, *macs]
+    for mac in macs:
+        t = graph.resolve("mac:" + mac) or graph.node_for_ha(idx.by_mac.get(mac) or idx.by_bt.get(mac))
+        if t:
+            return t, f"MAC {fmt_mac(mac)}"
+    for host in names:
+        t = graph.node_for_ha(idx.by_host.get(host.lower()))
+        if t:
+            return t, f"Host {host}"
+    wanted = {norm_name(x) for x in names if norm_name(x)}
+    if wanted:
+        hits = [n["id"] for n in graph.nodes.values()
+                if n["role"] != "ha" and (norm_name(n["name"]) in wanted
+                                          or norm_name(n["details"].get("ha_name")) in wanted)]
+        if len(hits) == 1:
+            return hits[0], "Gerätename"
+    return None, ""
+
+
+def add_thread_routers(graph: Graph, idx: HaIndex, ha_id: str, routers: list,
+                       master_id: str | None = None) -> str:
     """Border-Router (HomePod, Nest Hub, Aqara, OTBR …) als Thread-Knoten.
 
-    Gerät und Border-Router sind dasselbe Gerät mit zwei Funkschnittstellen: Der
-    Abgleich mit dem Fritz!Box-Client läuft über die IP-Adresse (mDNS) bzw. den Hostnamen.
+    Gerät und Border-Router sind dasselbe Gerät mit zwei Funkschnittstellen. Der
+    Abgleich mit dem Fritz!Box-Client läuft über IP (mDNS), MAC (device_tracker/ARP,
+    EUI-64-IPv6), Hostnamen und Gerätenamen.
     """
     merged = created = 0
     for r in routers:
@@ -531,20 +655,10 @@ def add_thread_routers(graph: Graph, idx: HaIndex, ha_id: str, routers: list) ->
         model = r.model_name or ""
         name = " ".join(x for x in (vendor, model) if x) or r.instance_name
         v4 = [a for a in r.addresses if ":" not in a]
-        target = None
-        for addr in v4:
-            target = graph.resolve("ip:" + addr)
-            if target:
-                break
-        if not target and r.server:
-            host = r.server.rstrip(".").lower()
-            short = host.split(".")[0]
-            target = graph.node_for_ha(idx.by_host.get(host))
-            if not target:
-                for n in graph.nodes.values():
-                    if n["name"].lower() in (host, short):
-                        target = n["id"]
-                        break
+        v6_macs = [m for m in (mac_from_ipv6(a) for a in r.addresses if ":" in a) if m]
+        host = (r.server or "").rstrip(".").lower()
+        names = [x for x in (host, host.split(".")[0] if host else "", r.instance_name) if x]
+        target, why = _find_node_for_host(graph, idx, v4, v6_macs, names)
         details = {"thread_role": "Border-Router", "thread_network": r.network_name,
                    "thread_version": r.thread_version, "thread_ext": ext,
                    "border_agent_id": r.border_agent_id,
@@ -552,13 +666,23 @@ def add_thread_routers(graph: Graph, idx: HaIndex, ha_id: str, routers: list) ->
         if target:
             graph.merge_into(key, target, [NET_THREAD], manufacturer=vendor, model=model, details=details)
             graph.add_sub_role(target, "thread_br")
+            graph.merge_log.append({"keep": graph.nodes[graph.resolve(target)]["name"], "drop": name,
+                                    "drop_id": key, "keep_id": graph.resolve(target),
+                                    "reason": f"Thread-Border-Router über {why}"})
             merged += 1
         else:
             graph.add(key, [NET_THREAD], name=name, role="thread_br", manufacturer=vendor, model=model,
                       ip=v4[0] if v4 else "", details=details)
-            graph.link(ha_id, key, NET_HOST, desc="Border-Router im Netzwerk (angenommen)", assumed=True)
+            if v4 and master_id:
+                # Hat eine IPv4, taucht aber in der Fritz!Box nicht auf: vermutlich per WLAN am Router
+                graph.link(master_id, key, NET_WIFI, band="unknown", assumed=True,
+                           desc="Netzwerkanbindung des Border-Routers (angenommen)")
+            else:
+                graph.link(ha_id, key, NET_HOST, desc="Border-Router im Netzwerk (angenommen)", assumed=True)
             created += 1
-    return f"{len(routers)} Border-Router ({merged} mit Fritz!Box-Gerät verknüpft)" if routers else "keine Border-Router gefunden"
+    if not routers:
+        return "keine Border-Router gefunden"
+    return f"{len(routers)} Border-Router ({merged} mit vorhandenem Gerät verknüpft, {created} ohne Zuordnung)"
 
 
 def add_matter(hass: HomeAssistant, graph: Graph, idx: HaIndex, ha_id: str) -> str:
@@ -749,12 +873,128 @@ def _num(value: Any) -> int | None:
         return None
 
 
+def _mac_int(value: Any) -> int | None:
+    h = norm_mac(value)
+    return int(h, 16) if len(h) == 12 else None
+
+
+def _keep_score(node: dict) -> int:
+    nets = set(node["networks"])
+    score = 4 * bool(nets & {NET_WIFI, NET_LAN}) + 2 * (node["role"] in ("master", "repeater", "ha", "client"))
+    score += 1 * (node["id"].split(":")[0] not in ("ble", "th", "mt", "zb", "bt"))
+    return score
+
+
+def unify_nodes(graph: Graph, idx: HaIndex) -> int:
+    """Nachlauf: dasselbe physische Gerät in mehreren Netzen zu EINEM Knoten vereinen.
+
+    1. gleiche HA-Geräte-ID
+    2. alle MAC-/Bluetooth-Verbindungen eines HA-Geräts (WLAN-MAC ↔ BT-Adresse)
+    3. Bluetooth-Adresse direkt neben der WLAN-MAC (ESP32: BT = WLAN + 2), eindeutig
+    4. identischer Gerätename zwischen BLE-Endgerät und WLAN/LAN-Client, eindeutig
+    """
+    before = len(graph.merge_log)
+
+    def pair(a: str, b: str, reason: str) -> None:
+        ra, rb = graph.resolve(a), graph.resolve(b)
+        if not ra or not rb or ra == rb:
+            return
+        keep, drop = (ra, rb) if _keep_score(graph.nodes[ra]) >= _keep_score(graph.nodes[rb]) else (rb, ra)
+        graph.merge_nodes(keep, drop, reason)
+
+    # 1 + 2: Home-Assistant-Geräteregistry
+    by_dev: dict[str, list[str]] = {}
+    for n in graph.nodes.values():
+        if n.get("ha_device_id"):
+            by_dev.setdefault(n["ha_device_id"], []).append(n["id"])
+    for ids in by_dev.values():
+        for other in ids[1:]:
+            pair(ids[0], other, "gleiches Gerät in Home Assistant")
+    for dev_id in list(by_dev):
+        dev = idx.device(dev_id)
+        node_id = graph.node_for_ha(dev_id)
+        if not dev or not node_id:
+            continue
+        for _ctype, cval in dev.connections:
+            m = norm_mac(cval)
+            for prefix in ("mac:", "ble:", "bt:"):
+                other = graph.resolve(prefix + m)
+                if other and graph.resolve(node_id) != other:
+                    pair(node_id, other, "MAC/Bluetooth-Adresse laut Home-Assistant-Geräteregistry")
+
+    # 3: Bluetooth-Adresse neben der WLAN-MAC
+    ble_only = [n for n in graph.nodes.values()
+                if n["role"] == "ble" and set(n["networks"]) <= {NET_BLE} and n.get("mac")]
+    ip_nodes = [n for n in graph.nodes.values()
+                if set(n["networks"]) & {NET_WIFI, NET_LAN} and n.get("mac") and n["role"] != "ha"]
+    cand: dict[str, list[str]] = {}
+    for b in ble_only:
+        bi = _mac_int(b["mac"])
+        if bi is None:
+            continue
+        for w in ip_nodes:
+            wi = _mac_int(w["mac"])
+            if wi is not None and wi >> 24 == bi >> 24 and 0 < abs(wi - bi) <= 4:
+                cand.setdefault(b["id"], []).append(w["id"])
+    taken: dict[str, int] = {}
+    for ws in cand.values():
+        for w in ws:
+            taken[w] = taken.get(w, 0) + 1
+    for bid, ws in cand.items():
+        if len(ws) == 1 and taken[ws[0]] == 1:
+            pair(ws[0], bid, "Bluetooth-Adresse liegt direkt neben der WLAN-MAC")
+
+    # 4: gleicher Name
+    ble_only = [n for n in graph.nodes.values()
+                if n["role"] == "ble" and set(n["networks"]) <= {NET_BLE}]
+    ip_nodes = [n for n in graph.nodes.values()
+                if set(n["networks"]) & {NET_WIFI, NET_LAN} and n["role"] not in ("ha", "master")]
+    by_name: dict[str, list[str]] = {}
+    for n in ip_nodes:
+        for nm in (n["name"], n["details"].get("ha_name")):
+            k = norm_name(nm)
+            if len(k) >= 4:
+                by_name.setdefault(k, []).append(n["id"])
+    ble_names: dict[str, list[str]] = {}
+    for b in ble_only:
+        k = norm_name(b["name"])
+        if len(k) >= 4 and not k == norm_name(b.get("mac")):
+            ble_names.setdefault(k, []).append(b["id"])
+    for k, bids in ble_names.items():
+        wids = set(by_name.get(k, []))
+        if len(bids) == 1 and len(wids) == 1:
+            pair(next(iter(wids)), bids[0], "gleicher Gerätename")
+    return len(graph.merge_log) - before
+
+
+async def _read_arp(hass: HomeAssistant) -> dict[str, str]:
+    """IP→MAC aus der ARP-Tabelle des HA-Hosts (nur lokales Subnetz, sonst leer)."""
+    def _read() -> dict[str, str]:
+        out: dict[str, str] = {}
+        try:
+            with open("/proc/net/arp", encoding="utf-8") as fh:
+                next(fh, None)
+                for line in fh:
+                    parts = line.split()
+                    if len(parts) >= 4 and parts[3] != "00:00:00:00:00:00":
+                        out[parts[0]] = norm_mac(parts[3])
+        except OSError:
+            pass
+        return out
+    return await hass.async_add_executor_job(_read)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 
 async def build_graph(hass: HomeAssistant, fritz: dict | None, fritz_status: str) -> dict:
     graph = Graph()
     idx = HaIndex(hass)
     sources: dict[str, str] = {"fritz": fritz_status}
+    try:
+        for ip, mac in (await _read_arp(hass)).items():
+            idx.ip_to_mac.setdefault(ip, mac)
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.debug("ARP-Tabelle nicht lesbar: %s", exc)
 
     master_id = add_fritz(graph, idx, fritz or {})
     ha_id = await add_ha_host(hass, graph, master_id)
@@ -770,7 +1010,7 @@ async def build_graph(hass: HomeAssistant, fritz: dict | None, fritz_status: str
 
     try:
         routers = await read_thread_routers(hass)
-        sources["thread"] = add_thread_routers(graph, idx, ha_id, routers)
+        sources["thread"] = add_thread_routers(graph, idx, ha_id, routers, master_id)
     except Exception as exc:  # noqa: BLE001
         _LOGGER.warning("Thread-Border-Router nicht lesbar: %s", exc, exc_info=True)
         sources["thread"] = f"Fehler: {exc}"
@@ -781,7 +1021,15 @@ async def build_graph(hass: HomeAssistant, fritz: dict | None, fritz_status: str
             _LOGGER.warning("Quelle %s konnte nicht gelesen werden: %s", name, exc, exc_info=True)
             sources[name] = f"Fehler: {exc}"
 
+    try:
+        merged_n = unify_nodes(graph, idx)
+        if merged_n:
+            sources["zusammenführung"] = f"{merged_n} Geräte aus mehreren Netzen vereint"
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.warning("Geräte-Zusammenführung fehlgeschlagen: %s", exc, exc_info=True)
+
     result = graph.as_dict()
+    result["merges"] = graph.merge_log
     result["sources"] = sources
     try:
         result.update(add_spatial(hass, graph))
