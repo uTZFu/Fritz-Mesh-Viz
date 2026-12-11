@@ -113,6 +113,28 @@ Oben im Panel zwischen **Netz** (Kräfte-Graph) und **Karte** umschalten.
 
 **Signalqualität (wie in den HA-Visualisierungen):** Linienstärke nach LQI (Zigbee/Thread: > 200 dick, > 100 mittel) bzw. RSSI (Bluetooth: > −33 dBm dick, > −66 mittel). Der Filter *Signalqualität* färbt Zigbee-/Bluetooth-Linien grün→rot ein. Gepunktete Zigbee-Linien sind Nachbarschaften ohne Eltern/Kind-Beziehung. *ZHA-Scan* stößt das Neueinlesen der Nachbartabellen an.
 
+### Rollen: Master, Router, Endgerät
+
+Alle Netze folgen derselben Logik wie die HA-Visualisierungen. Kreis = Master/Gateway oder Endgerät, **Raute = Router/Proxy**:
+
+| Netz | Master / Gateway | Router / Proxy | Endgerät |
+|---|---|---|---|
+| WLAN/LAN | Fritz!Box (Mesh-Master) | Mesh-Repeater | Clients |
+| Zigbee | Koordinator | Router | Endgerät |
+| Bluetooth | **Master** = Adapter von Home Assistant | **Proxy** = entfernter Scanner (ESPHome, Shelly …) | Gerät; jeder Scanner, der es hört, ist eine Verbindung mit RSSI |
+| Thread | **Border-Router** (HomePod, Nest Hub, Aqara, OTBR …) | Leader, Router | REED, schlafendes Endgerät |
+| Matter | Bridge (Zusatzrolle) | – | Knoten über WLAN, LAN oder Thread |
+
+Bluetooth LE kennt kein Routing; „Router" bedeutet hier Proxy. Border-Router stammen aus dem mDNS-Cache (`_meshcop._udp`, dieselbe Quelle wie die Thread-Seite in HA) und werden über IP/Hostname mit dem Fritz!Box-Client desselben Geräts zu **einem** Knoten zusammengeführt. Ein HomePod ist kein Matter-Knoten in HA (er ist Controller und Border-Router) und zeigt Bluetooth nur mit zufälligen Adressen; er erscheint deshalb als WLAN-Client + Thread-Border-Router, nicht als Matter-/BLE-Gerät.
+
+### Karte: Gebäudeumriss, Wände, Etagen
+
+- **OSM-Umriss laden** (Bearbeiten-Modus, einmalig): holt den Gebäudeumriss am in HA konfigurierten Standort sowie die Nachbargebäude von OpenStreetMap (Overpass-API, vom Browser aus, nach Bestätigung) und rechnet in Meter um. Der Umriss wird mit gespeichert. Gebäude anklicken wählt ein anderes als Haus. Daten © OpenStreetMap-Mitwirkende (ODbL).
+- **Etagen** lassen sich als Fläche verschieben (Räume, Geräte und Wände wandern mit) und am blauen Eckgriff skalieren; der Etagenabstand ist einstellbar.
+- **Wand zeichnen / löschen**: Etage wählen, Punkte klicken (Raster 25 cm), Doppelklick oder Esc beendet.
+- **Geräteliste**: noch nicht platzierte Geräte per Drag & Drop auf die Etage ziehen.
+- **Tooltips** zeigen in Netz- und Kartenansicht Rolle, Ort (Etage › Bereich), Hersteller/Modell, Firmware, Integration, Zigbee-/BLE-/Thread-Details (IEEE, LQI, RSSI, Scanner, Ext-Adresse …) und die stärksten Verbindungen. Filter *Matter* blendet Matter-Geräte aus, *Ringlayout* ordnet Master innen, Router mittig, Endgeräte außen an.
+
 ## Usage
 
 After setup, a **"Fritz Mesh"** entry appears in the HA sidebar. Click it or navigate directly to:
