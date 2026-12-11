@@ -41,6 +41,9 @@
     this._texCache = {};
     this._sprites = []; this._roomMeshes = []; this._handles = [];
     this._running = false; this._drag = null; this._changeTimer = null;
+    this.tool = "move"; this.gap = GAP; this.bld = null; this.fb = null;
+    this._plateMeshes = []; this._floorHandles = []; this._wallMeshes = []; this._ctxMeshes = [];
+    this._wallStart = null; this._preview = null;
 
     var w = host.clientWidth || 800, h = host.clientHeight || 500;
     this.scene = new T.Scene();
@@ -72,9 +75,15 @@
     this._onUp = function (e) { self._pointerUp(e); };
     var cv = this.renderer.domElement;
     cv.addEventListener("pointerdown", this._onDown);
+    // Hover am Canvas selbst (in HAs Shadow-DOM wird e.target an window umgeschrieben),
+    // Ziehen am window, damit es auch außerhalb des Canvas weiterläuft.
+    cv.addEventListener("pointermove", this._onMove);
     window.addEventListener("pointermove", this._onMove);
     window.addEventListener("pointerup", this._onUp);
     cv.addEventListener("pointerleave", function () { if (!self._drag && cb.onOut) cb.onOut(); });
+    this._onKey = function (e) { if (e.key === "Escape") self._endWall(); };
+    window.addEventListener("keydown", this._onKey);
+    cv.addEventListener("dblclick", function () { self._endWall(); });
     if (window.ResizeObserver) {
       this._ro = new ResizeObserver(function () { self.resize(); });
       this._ro.observe(host);
@@ -108,8 +117,10 @@
 
   P.dispose = function () {
     this.stop();
+    this.renderer.domElement.removeEventListener("pointermove", this._onMove);
     window.removeEventListener("pointermove", this._onMove);
     window.removeEventListener("pointerup", this._onUp);
+    window.removeEventListener("keydown", this._onKey);
     if (this._ro) this._ro.disconnect();
     this.controls.dispose();
     this.renderer.dispose();
@@ -124,6 +135,9 @@
     this.layout = layout || this.layout;
     if (!this.layout.rooms) this.layout.rooms = {};
     if (!this.layout.nodes) this.layout.nodes = {};
+    if (!this.layout.floors) this.layout.floors = {};
+    if (!this.layout.walls) this.layout.walls = {};
+    if (!this.layout.context) this.layout.context = [];
     this._compute();
     this._build();
     if (!keepCamera || !this._fitted) { this._fitted = true; this.fit(); }
@@ -131,9 +145,17 @@
   P.setFloor = function (sel) { this.floorSel = sel || "all"; this._applyFloorVisibility(); this.fit(); };
   P.setEdit = function (on) {
     this.edit = !!on;
-    var i; for (i = 0; i < this._handles.length; i++) this._handles[i].visible = this.edit;
-    this.renderer.domElement.style.cursor = this.edit ? "move" : "";
+    var i;
+    for (i = 0; i < this._handles.length; i++) this._handles[i].visible = this.edit;
+    for (i = 0; i < this._floorHandles.length; i++) this._floorHandles[i].visible = this.edit;
+    if (!this.edit) this._endWall();
+    this._cursor();
   };
+  P.setTool = function (t) { this.tool = t; this._endWall(); this._cursor(); };
+  P._cursor = function () {
+    this.renderer.domElement.style.cursor = !this.edit ? "" : (this.tool === "wall" ? "crosshair" : this.tool === "erase" ? "not-allowed" : "move");
+  };
+  P.setGap = function (g) { this.layout.gap = g; this._emitChange(); this.setData(this.data, this.layout, true); };
   P.floorList = function () { return this.floors.map(function (f) { return { key: f.key, name: f.name }; }); };
 
   P._compute = function () {
@@ -165,8 +187,20 @@
       var la = a === "" ? -1e9 : floorMeta[a].level, lb = b === "" ? -1e9 : floorMeta[b].level;
       return la - lb;
     });
+    this.gap = lay.gap && lay.gap >= 2 ? lay.gap : GAP;
+    var gap = this.gap;
+    this.bld = lay.building && lay.building.points && lay.building.points.length >= 3 ? lay.building : null;
+    var fb = null;
+    if (this.bld) {
+      fb = { minX: 1e9, minZ: 1e9, maxX: -1e9, maxZ: -1e9 };
+      this.bld.points.forEach(function (q) {
+        fb.minX = Math.min(fb.minX, q[0]); fb.maxX = Math.max(fb.maxX, q[0]);
+        fb.minZ = Math.min(fb.minZ, q[1]); fb.maxZ = Math.max(fb.maxZ, q[1]);
+      });
+    }
+    this.fb = fb;
     this.floors = keys.map(function (k, i) {
-      return { key: k, name: k === "" ? "Ohne Etage" : floorMeta[k].name, idx: i, y: i * GAP, bounds: null };
+      return { key: k, name: k === "" ? "Ohne Etage" : floorMeta[k].name, idx: i, y: i * gap, bounds: null };
     });
     var floorByKey = {};
     this.floors.forEach(function (f) { floorByKey[f.key] = f; });
@@ -181,13 +215,15 @@
         var na = areaMeta[aa] ? areaMeta[aa].name : aa, nb = areaMeta[bb] ? areaMeta[bb].name : bb;
         return na.localeCompare(nb);
       });
-      var cx = 0, cz = 0, rowD = 0;
+      var x0 = fb ? fb.minX + 0.8 : 0, z0 = fb ? fb.minZ + 0.8 : 0;
+      var rowMax = fb ? Math.max(8, fb.maxX - fb.minX - 1.6) : ROW_MAX;
+      var cx = x0, cz = z0, rowD = 0;
       rk.forEach(function (key) {
         var ak = key.split("/")[1], n = counts[key].length;
         var cols = Math.max(1, Math.ceil(Math.sqrt(n * 1.4)));
         var rows = Math.ceil(n / cols);
         var w = Math.max(MIN_W, cols * SPACING + 1.2), dd = Math.max(MIN_D, rows * SPACING + 1.2);
-        if (cx > 0 && cx + w > ROW_MAX) { cx = 0; cz += rowD + 1.5; rowD = 0; }
+        if (cx > x0 && cx + w > x0 + rowMax) { cx = x0; cz += rowD + 1.5; rowD = 0; }
         var room = { key: key, floor: f.key, area: ak, x: cx, z: cz, w: w, d: dd,
           name: ak ? (areaMeta[ak] ? areaMeta[ak].name : ak) : "Ohne Bereich" };
         cx += w + 1.5; rowD = Math.max(rowD, dd);
@@ -204,8 +240,7 @@
       var list = counts[rk].filter(function (n) { return !lay.nodes[n.id]; });
       // Reihenfolge: Hubs zuerst, dann Name
       list.sort(function (a, b) {
-        var ha = (a.role === "master" || a.role === "repeater" || a.role === "ha" || a.role === "zb_coordinator") ? 0 : 1;
-        var hb = (b.role === "master" || b.role === "repeater" || b.role === "ha" || b.role === "zb_coordinator") ? 0 : 1;
+        var ha = self.cb.isHub(a) ? 0 : 1, hb = self.cb.isHub(b) ? 0 : 1;
         return ha - hb || String(a.name || a.id).localeCompare(String(b.name || b.id));
       });
       var cols = Math.max(1, Math.floor((room.w - 0.8) / SPACING));
@@ -239,6 +274,10 @@
       });
       if (minX > maxX) { minX = 0; minZ = 0; maxX = 6; maxZ = 5; }
       f.bounds = { minX: minX - 1.5, minZ: minZ - 1.5, maxX: maxX + 1.5, maxZ: maxZ + 1.5 };
+      var sr = lay.floors[f.key];
+      if (sr) { f.bounds = { minX: sr.x, minZ: sr.z, maxX: sr.x + sr.w, maxZ: sr.z + sr.d }; f.stored = true; }
+      else if (fb) { f.bounds = { minX: fb.minX, minZ: fb.minZ, maxX: fb.maxX, maxZ: fb.maxZ }; f.stored = false; }
+      else f.stored = false;
     });
   };
 
@@ -257,6 +296,8 @@
       });
     }
     this._sprites = []; this._roomMeshes = []; this._handles = [];
+    this._plateMeshes = []; this._floorHandles = []; this._wallMeshes = []; this._ctxMeshes = [];
+    this._preview = null;
   };
 
   P._label = function (text, css) {
@@ -267,7 +308,8 @@
     var T = this.T, cb = this.cb;
     var keys = cb.keys(n), r = cb.radius(n), hub = cb.isHub(n);
     var ring = keys.length > 1 || (hub && keys.length >= 1);
-    var id = [cb.color(n), keys.join(","), n.active ? 1 : 0, cb.icon(n), ring ? 1 : 0].join("|");
+    var shape = cb.shape ? cb.shape(n) : "circle";
+    var id = [cb.color(n), keys.join(","), n.active ? 1 : 0, cb.icon(n), ring ? 1 : 0, shape].join("|");
     if (this._texCache[id]) return this._texCache[id];
     var S = 128, c = document.createElement("canvas"); c.width = c.height = S;
     var g = c.getContext("2d"), m = S / 2, rr = 34;
@@ -280,7 +322,10 @@
       });
     }
     g.globalAlpha = n.active ? 1 : 0.4;
-    g.beginPath(); g.arc(m, m, rr, 0, Math.PI * 2); g.fillStyle = cb.color(n); g.fill();
+    g.beginPath();
+    if (shape === "diamond") { var q = rr * 1.2; g.moveTo(m, m - q); g.lineTo(m + q, m); g.lineTo(m, m + q); g.lineTo(m - q, m); g.closePath(); }
+    else g.arc(m, m, rr, 0, Math.PI * 2);
+    g.fillStyle = cb.color(n); g.fill();
     g.globalAlpha = 1;
     g.lineWidth = n.active ? 3 : 4; g.strokeStyle = n.active ? "rgba(255,255,255,.7)" : "#c62828";
     if (!n.active) g.setLineDash([8, 6]);
@@ -303,21 +348,14 @@
 
     // Etagenplatten + Räume
     this.floors.forEach(function (f) {
-      var b = f.bounds, w = b.maxX - b.minX, d = b.maxZ - b.minZ;
       var grp = new T.Group(); grp.userData.floor = f.key; f.group = grp;
-      var plate = new T.Mesh(new T.PlaneGeometry(w, d), new T.MeshBasicMaterial({ color: 0x90a4ae, transparent: true, opacity: 0.1, side: T.DoubleSide, depthWrite: false }));
-      plate.rotation.x = -Math.PI / 2;
-      plate.position.set(b.minX + w / 2, f.y, b.minZ + d / 2);
-      grp.add(plate);
-      var edge = new T.LineSegments(new T.EdgesGeometry(new T.PlaneGeometry(w, d)), matLine(0x78909c, 0.7));
-      edge.rotation.x = -Math.PI / 2; edge.position.copy(plate.position);
-      grp.add(edge);
-      var fl = self._label(f.name, "font-size:14px;font-weight:700;opacity:.8");
-      fl.position.set(b.minX, f.y, b.maxZ + 0.2);
-      grp.add(fl);
-      f.plate = plate;
+      f._plateObjs = null; f._fh = null;
+      f._fl = self._label(f.name, "font-size:14px;font-weight:700;opacity:.8");
+      grp.add(f._fl);
       self.world.add(grp);
+      self._buildPlate(f);
     });
+    this._buildContext();
     Object.keys(this.rooms).forEach(function (k) { self._buildRoom(self.rooms[k]); });
 
     // Knoten
@@ -333,16 +371,89 @@
       self.floors.forEach(function (f) { if (f.key === p.floor) f.group.add(sp); });
       self._sprites.push(sp);
       self._nodeObj[n.id] = sp;
-      if (cb.isHub(n) || n.role === "zb_coordinator" || n.role === "bt_scanner") {
+      if (cb.isHub(n)) {
         var lb = self._label(n.name || n.id, "font-weight:500;font-size:11px");
         lb.position.set(0, -0.6 - s * 0.05, 0);
         sp.add(lb);
       }
     });
 
+    this._buildWalls();
     this._buildLinks();
     this._applyFloorVisibility();
     this.setEdit(this.edit);
+  };
+
+  // Etagenplatte: Rechteck oder (mit OSM-Umriss) das Gebäudepolygon, auf das Plattenrechteck skaliert
+  P._buildPlate = function (f) {
+    var T = this.T, b = f.bounds, w = b.maxX - b.minX, d = b.maxZ - b.minZ, grp = f.group, self = this, fb = this.fb;
+    if (f._plateObjs) f._plateObjs.forEach(function (o) {
+      grp.remove(o); if (o.geometry) o.geometry.dispose(); if (o.material) o.material.dispose();
+      self._plateMeshes = self._plateMeshes.filter(function (m) { return m !== o; });
+    });
+    var plate, edge, pts = null;
+    if (this.bld && fb) {
+      var fw = Math.max(0.01, fb.maxX - fb.minX), fd = Math.max(0.01, fb.maxZ - fb.minZ);
+      pts = this.bld.points.map(function (q) { return [b.minX + (q[0] - fb.minX) / fw * w, b.minZ + (q[1] - fb.minZ) / fd * d]; });
+    }
+    var mat = new T.MeshBasicMaterial({ color: 0x90a4ae, transparent: true, opacity: pts ? 0.18 : 0.1, side: T.DoubleSide, depthWrite: false });
+    if (pts) {
+      var shape = new T.Shape(pts.map(function (q) { return new T.Vector2(q[0], -q[1]); }));
+      plate = new T.Mesh(new T.ShapeGeometry(shape), mat);
+      plate.rotation.x = -Math.PI / 2; plate.position.set(0, f.y, 0);
+      var loop = pts.concat([pts[0]]).map(function (q) { return new T.Vector3(q[0], f.y + 0.01, q[1]); });
+      edge = new T.Line(new T.BufferGeometry().setFromPoints(loop), new T.LineBasicMaterial({ color: 0x455a64, transparent: true, opacity: 0.95 }));
+    } else {
+      plate = new T.Mesh(new T.PlaneGeometry(w, d), mat);
+      plate.rotation.x = -Math.PI / 2; plate.position.set(b.minX + w / 2, f.y, b.minZ + d / 2);
+      edge = new T.LineSegments(new T.EdgesGeometry(new T.PlaneGeometry(w, d)), new T.LineBasicMaterial({ color: 0x78909c, transparent: true, opacity: 0.7 }));
+      edge.rotation.x = -Math.PI / 2; edge.position.copy(plate.position);
+    }
+    plate.userData.plate = f.key;
+    grp.add(plate); grp.add(edge);
+    f._plateObjs = [plate, edge]; f.plate = plate;
+    this._plateMeshes.push(plate);
+    if (!f._fh) {
+      f._fh = new T.Mesh(new T.BoxGeometry(0.7, 0.3, 0.7), new T.MeshBasicMaterial({ color: 0x1e88e5 }));
+      f._fh.userData.fhandle = f.key;
+      grp.add(f._fh); this._floorHandles.push(f._fh);
+    }
+    f._fh.position.set(b.maxX, f.y + 0.2, b.maxZ);
+    f._fh.visible = this.edit;
+    f._fl.position.set(b.minX, f.y, b.maxZ + 0.2);
+  };
+
+  // Wände: je Etage Liste [x1,z1,x2,z2], als flache Quader (3D) bzw. Striche (Draufsicht)
+  P._buildWalls = function () {
+    var T = this.T, self = this;
+    this._wallMeshes.forEach(function (m) { if (m.parent) m.parent.remove(m); m.geometry.dispose(); m.material.dispose(); });
+    this._wallMeshes = [];
+    var mat = new T.MeshBasicMaterial({ color: 0x8d6e63, transparent: true, opacity: 0.9 });
+    Object.keys(this.layout.walls || {}).forEach(function (fk) {
+      var f = self._floorOf(fk); if (!f) return;
+      (self.layout.walls[fk] || []).forEach(function (w, i) {
+        var dx = w[2] - w[0], dz = w[3] - w[1], len = Math.sqrt(dx * dx + dz * dz);
+        if (len < 0.05) return;
+        var m = new T.Mesh(new T.BoxGeometry(len, 1.8, 0.15), mat.clone());
+        m.position.set((w[0] + w[2]) / 2, f.y + 0.9, (w[1] + w[3]) / 2);
+        m.rotation.y = -Math.atan2(dz, dx);
+        m.userData.wall = { floor: fk, i: i };
+        f.group.add(m); self._wallMeshes.push(m);
+      });
+    });
+  };
+
+  // Umgebung aus OSM: Nachbargebäude als graue Flächen unter der untersten Etage
+  P._buildContext = function () {
+    var T = this.T, self = this, base = this.floors.length ? this.floors[0].y - 0.4 : -0.4;
+    (this.layout.context || []).forEach(function (pts, i) {
+      var shape = new T.Shape(pts.map(function (q) { return new T.Vector2(q[0], -q[1]); }));
+      var m = new T.Mesh(new T.ShapeGeometry(shape), new T.MeshBasicMaterial({ color: 0x9e9e9e, transparent: true, opacity: 0.28, side: T.DoubleSide, depthWrite: false }));
+      m.rotation.x = -Math.PI / 2; m.position.y = base; m.userData.ctx = i;
+      var loop = pts.concat([pts[0]]).map(function (q) { return new T.Vector3(q[0], base + 0.01, q[1]); });
+      var ln = new T.Line(new T.BufferGeometry().setFromPoints(loop), new T.LineBasicMaterial({ color: 0x757575, transparent: true, opacity: 0.8 }));
+      self.world.add(m); self.world.add(ln); self._ctxMeshes.push(m);
+    });
   };
 
   P._buildRoom = function (r) {
@@ -494,6 +605,7 @@
     if (e.button !== 0) return;
     this._down = { x: e.clientX, y: e.clientY, moved: false };
     var sp = this._hitNode(e);
+    if (this.edit && this.tool !== "move") { this._clickNode = null; return; }   // Wand-/Radiergummi-Werkzeug: Klick wird beim Loslassen ausgewertet
     if (this.edit) {
       if (sp) {
         var n = sp.userData.node, p = this.pos[n.id], pt = this._planePoint(p.y + 0.55);
@@ -504,6 +616,12 @@
       if (hs.length) {
         this._freeze();
         this._drag = { type: "resize", key: hs[0].object.userData.handle };
+        this.controls.enabled = false; return;
+      }
+      var fhs = this.ray.intersectObjects(this._floorHandles.filter(function (h) { return h.parent && h.parent.visible; }), false);
+      if (fhs.length) {
+        this._freezeAll();
+        this._drag = { type: "fresize", key: fhs[0].object.userData.fhandle };
         this.controls.enabled = false; return;
       }
       var rm = this.ray.intersectObjects(this._roomMeshes.filter(function (m) { return m.parent && m.parent.parent && m.parent.parent.visible; }), false);
@@ -519,6 +637,17 @@
         this._drag = { type: "room", key: key, ox: pt2 ? pt2.x - room.x : 0, oz: pt2 ? pt2.z - room.z : 0, inside: inside, last: { x: room.x, z: room.z } };
         this.controls.enabled = false; return;
       }
+      // Etagenplatte: ganze Etage (Räume, Geräte, Wände) verschieben
+      var pl = this.ray.intersectObjects(this._plateMeshes.filter(function (m) { return m.parent && m.parent.visible; }), false);
+      if (pl.length) {
+        var fk = pl[0].object.userData.plate, fl = this._floorOf(fk), pt5 = this._planePoint(fl.y), self2 = this, orig = {};
+        this._freezeAll();
+        Object.keys(this.pos).forEach(function (id) { if (self2.pos[id].floor === fk) orig[id] = { x: self2.pos[id].x, z: self2.pos[id].z }; });
+        this._drag = { type: "floor", key: fk, ox: pt5 ? pt5.x : 0, oz: pt5 ? pt5.z : 0, dx: 0, dz: 0, orig: orig };
+        this.controls.enabled = false; return;
+      }
+      var cx = this.ray.intersectObjects(this._ctxMeshes, false);
+      if (cx.length) { this._clickCtx = cx[0].object.userData.ctx; return; }
     }
     this._clickNode = sp ? sp.userData.node : null;
   };
@@ -526,8 +655,10 @@
   P._pointerMove = function (e) {
     if (this._down && (Math.abs(e.clientX - this._down.x) + Math.abs(e.clientY - this._down.y)) > 4) this._down.moved = true;
     var d = this._drag;
+    if (d && e.currentTarget === this.renderer.domElement) return;   // Ziehen nur über window
     if (!d) {
-      if (e.target !== this.renderer.domElement) return;
+      if (e.currentTarget !== this.renderer.domElement) return;   // window-Aufruf ignorieren, Canvas-Aufruf behandelt Hover
+      this._updatePreview(e);
       var sp = this._hitNode(e);
       if (sp) { if (this.cb.onHover) this.cb.onHover(e, sp.userData.node); }
       else if (this.cb.onOut) this.cb.onOut();
@@ -552,6 +683,19 @@
         self._nodeObj[id].position.x = q.x; self._nodeObj[id].position.z = q.z;
       });
       this._updateLinks();
+    } else if (d.type === "floor") {
+      var ff = this._floorOf(d.key), pt6 = this._planePoint(ff.y);
+      if (!pt6) return;
+      d.dx = pt6.x - d.ox; d.dz = pt6.z - d.oz;
+      ff.group.position.set(d.dx, 0, d.dz);
+      var self3 = this;
+      Object.keys(d.orig).forEach(function (id) { self3.pos[id].x = d.orig[id].x + d.dx; self3.pos[id].z = d.orig[id].z + d.dz; });
+      this._updateLinks();
+    } else if (d.type === "fresize") {
+      var fr = this._floorOf(d.key), pt7 = this._planePoint(fr.y);
+      if (!pt7) return;
+      fr.bounds.maxX = Math.max(fr.bounds.minX + 3, pt7.x); fr.bounds.maxZ = Math.max(fr.bounds.minZ + 3, pt7.z);
+      this._buildPlate(fr);
     } else if (d.type === "resize") {
       var r2 = this.rooms[d.key], f2 = this._floorOf(r2.floor), pt4 = this._planePoint(f2.y + 0.02);
       if (!pt4) return;
@@ -560,10 +704,20 @@
     }
   };
 
-  P._pointerUp = function () {
-    var d = this._drag, dn = this._down, clicked = this._clickNode;
-    this._drag = null; this._down = null; this._clickNode = null;
+  P._pointerUp = function (e) {
+    var d = this._drag, dn = this._down, clicked = this._clickNode, ctx = this._clickCtx;
+    this._drag = null; this._down = null; this._clickNode = null; this._clickCtx = null;
     this.controls.enabled = true;
+    if (!d && this.edit && this.tool !== "move" && dn && !dn.moved && e && (e.composedPath ? e.composedPath()[0] : e.target) === this.renderer.domElement) {
+      this._toolClick(e); return;
+    }
+    if (!d && ctx != null && dn && !dn.moved) { this.selectBuilding(ctx); return; }
+    if (d && d.type === "floor") {
+      if (Math.abs(d.dx) + Math.abs(d.dz) > 0.01) this._commitFloorMove(d);
+      else this._floorOf(d.key).group.position.set(0, 0, 0);
+      return;
+    }
+    if (d && d.type === "fresize") { this._commitFloors(); this._emitChange(); return; }
     if (d) {
       if (d.type === "room") d.inside.forEach(this._commitNode, this), this._commitRoom(d.key);
       else if (d.type === "resize") this._commitRoom(d.key);
@@ -593,6 +747,128 @@
     this._changeTimer = setTimeout(function () { if (self.cb.onChange) self.cb.onChange(self.layout); }, 500);
   };
 
+  P._freezeAll = function () {
+    this._freeze();
+    var self = this;
+    this.floors.forEach(function (f) {
+      if (!self.layout.floors[f.key]) self.layout.floors[f.key] = { x: f.bounds.minX, z: f.bounds.minZ, w: f.bounds.maxX - f.bounds.minX, d: f.bounds.maxZ - f.bounds.minZ };
+    });
+  };
+  P._commitFloors = function () {
+    var self = this;
+    this.floors.forEach(function (f) {
+      self.layout.floors[f.key] = { x: f.bounds.minX, z: f.bounds.minZ, w: f.bounds.maxX - f.bounds.minX, d: f.bounds.maxZ - f.bounds.minZ };
+    });
+  };
+  P._commitFloorMove = function (d) {
+    var self = this, f = this._floorOf(d.key), lay = this.layout;
+    Object.keys(this.rooms).forEach(function (k) {
+      var r = self.rooms[k]; if (r.floor !== d.key) return;
+      r.x += d.dx; r.z += d.dz; self._commitRoom(k);
+    });
+    Object.keys(d.orig).forEach(function (id) { self._commitNode(id); });
+    (lay.walls[d.key] || []).forEach(function (w) { w[0] += d.dx; w[2] += d.dx; w[1] += d.dz; w[3] += d.dz; });
+    f.bounds = { minX: f.bounds.minX + d.dx, maxX: f.bounds.maxX + d.dx, minZ: f.bounds.minZ + d.dz, maxZ: f.bounds.maxZ + d.dz };
+    this._commitFloors();
+    this._emitChange();
+    this.setData(this.data, lay, true);
+  };
+
+  // ── Wände zeichnen / löschen, Gebäude wählen, Drop aus der Geräteliste ─────
+  P._snap = function (v) { return Math.round(v * 4) / 4; };
+  P._wallFloor = function () {
+    var f = this.floorSel !== "all" ? this._floorOf(this.floorSel) : null;
+    if (!f && this.cb.onNotice) this.cb.onNotice("Zum Zeichnen von Wänden zuerst oben eine Etage wählen.");
+    return f;
+  };
+  P._toolClick = function (e) {
+    this._setRay(e);
+    var self = this;
+    if (this.tool === "erase") {
+      var hs = this.ray.intersectObjects(this._wallMeshes.filter(function (m) { return m.parent && m.parent.visible; }), false);
+      if (hs.length) {
+        var w = hs[0].object.userData.wall;
+        this.layout.walls[w.floor].splice(w.i, 1);
+        if (!this.layout.walls[w.floor].length) delete this.layout.walls[w.floor];
+        this._emitChange(); this._buildWalls(); this._applyFloorVisibility();
+      }
+      return;
+    }
+    var f = this._wallFloor(); if (!f) return;
+    var pt = this._planePoint(f.y); if (!pt) return;
+    var x = this._snap(pt.x), z = this._snap(pt.z);
+    if (!this._wallStart) { this._wallStart = { x: x, z: z, floor: f.key }; return; }
+    if (this._wallStart.floor === f.key && (x !== this._wallStart.x || z !== this._wallStart.z)) {
+      (this.layout.walls[f.key] = this.layout.walls[f.key] || []).push([this._wallStart.x, this._wallStart.z, x, z]);
+      this._wallStart = { x: x, z: z, floor: f.key };
+      this._emitChange(); this._buildWalls(); this._applyFloorVisibility();
+    }
+  };
+  P._endWall = function () {
+    this._wallStart = null;
+    if (this._preview) { this.world.remove(this._preview); this._preview.geometry.dispose(); this._preview = null; }
+  };
+  P._updatePreview = function (e) {
+    if (!(this.edit && this.tool === "wall" && this._wallStart)) return;
+    var f = this._floorOf(this._wallStart.floor); if (!f) return;
+    this._setRay(e);
+    var pt = this._planePoint(f.y); if (!pt) return;
+    var T = this.T;
+    var a = new T.Vector3(this._wallStart.x, f.y + 0.1, this._wallStart.z), b = new T.Vector3(this._snap(pt.x), f.y + 0.1, this._snap(pt.z));
+    if (!this._preview) {
+      this._preview = new T.Line(new T.BufferGeometry(), new T.LineBasicMaterial({ color: 0xff7043 }));
+      this.world.add(this._preview);
+    }
+    this._preview.geometry.setFromPoints([a, b]);
+  };
+
+  // OSM: Gebäude + Umgebung setzen (Koordinaten in Metern)
+  P.setBuilding = function (building, context) {
+    this.layout.building = building || null;
+    this.layout.context = context || [];
+    this.layout.floors = {};          // Etagenplatten folgen wieder dem Umriss
+    this._emitChange();
+    this.setData(this.data, this.layout, false);
+  };
+  P.selectBuilding = function (i) {
+    var ctx = (this.layout.context || []).slice(), pts = ctx[i];
+    if (!pts) return;
+    var old = this.layout.building;
+    ctx.splice(i, 1);
+    if (old && old.points) ctx.push(old.points);
+    this.layout.building = { points: pts, name: "", levels: null, osm_id: "" };
+    this.layout.context = ctx;
+    this.layout.floors = {};
+    this._emitChange();
+    this.setData(this.data, this.layout, true);
+  };
+  P.buildingInfo = function () {
+    if (!this.fb) return null;
+    var pts = this.bld.points, a = 0;
+    for (var i = 0; i < pts.length; i++) { var q = pts[i], r = pts[(i + 1) % pts.length]; a += q[0] * r[1] - r[0] * q[1]; }
+    return { area: Math.abs(a) / 2, w: this.fb.maxX - this.fb.minX, d: this.fb.maxZ - this.fb.minZ, levels: this.bld.levels, name: this.bld.name };
+  };
+
+  // Drop eines Geräts aus der Liste auf die Karte
+  P.dropNode = function (id, clientX, clientY) {
+    if (!this.pos[id]) return false;
+    var T = this.T, best = null, self = this;
+    this._setRay({ clientX: clientX, clientY: clientY });
+    var cands = this.floors.filter(function (f) { return self.floorSel === "all" || self.floorSel === f.key; });
+    cands.forEach(function (f) {
+      var pt = self._planePoint(f.y + 0.55); if (!pt) return;
+      var b = f.bounds, inside = pt.x >= b.minX - 2 && pt.x <= b.maxX + 2 && pt.z >= b.minZ - 2 && pt.z <= b.maxZ + 2;
+      var dist = pt.distanceTo(self.camera.position);
+      if (inside && (!best || dist < best.dist)) best = { f: f, pt: pt, dist: dist };
+    });
+    if (!best) return false;
+    this._freeze();
+    this.layout.nodes[id] = { x: best.pt.x, z: best.pt.z, floor: best.f.key };
+    this._emitChange();
+    this.setData(this.data, this.layout, true);
+    return true;
+  };
+
   // API für Bearbeiten-Dialog
   P.setNodeFloor = function (id, floorKey) {
     var p = this.pos[id], f = this._floorOf(floorKey);
@@ -603,7 +879,97 @@
     this.setData(this.data, this.layout, true);
   };
   P.resetNode = function (id) { delete this.layout.nodes[id]; this._emitChange(); this.setData(this.data, this.layout, true); };
-  P.resetLayout = function () { this.layout = { rooms: {}, nodes: {} }; this._emitChange(); this.setData(this.data, this.layout, true); };
+  P.resetLayout = function () {
+    var l = this.layout;   // OSM-Umriss und Abstand bleiben, alles andere wird zurückgesetzt
+    this.layout = { rooms: {}, nodes: {}, floors: {}, walls: {}, building: l.building || null, context: l.context || [], gap: l.gap || null };
+    this._emitChange(); this.setData(this.data, this.layout, true);
+  };
+  P.clearBuilding = function () { this.layout.building = null; this.layout.context = []; this.layout.floors = {}; this._emitChange(); this.setData(this.data, this.layout, true); };
+  P.placedIds = function () {
+    var self = this;
+    return Object.keys(this.pos).filter(function (id) { return !self.pos[id].auto; });
+  };
+
+  // ── OpenStreetMap / Overpass ───────────────────────────────────────────────
+  function polyArea(pts) {
+    var a = 0;
+    for (var i = 0; i < pts.length; i++) { var q = pts[i], r = pts[(i + 1) % pts.length]; a += q[0] * r[1] - r[0] * q[1]; }
+    return Math.abs(a) / 2;
+  }
+  function inPoly(pt, poly) {
+    var inside = false;
+    for (var i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      var xi = poly[i][0], zi = poly[i][1], xj = poly[j][0], zj = poly[j][1];
+      if (((zi > pt[1]) !== (zj > pt[1])) && (pt[0] < (xj - xi) * (pt[1] - zi) / (zj - zi) + xi)) inside = !inside;
+    }
+    return inside;
+  }
+  function distToPoly(pt, poly) {
+    var best = 1e9;
+    for (var i = 0; i < poly.length; i++) {
+      var a = poly[i], b = poly[(i + 1) % poly.length], dx = b[0] - a[0], dz = b[1] - a[1];
+      var t = dx || dz ? Math.max(0, Math.min(1, ((pt[0] - a[0]) * dx + (pt[1] - a[1]) * dz) / (dx * dx + dz * dz))) : 0;
+      var ex = a[0] + t * dx - pt[0], ez = a[1] + t * dz - pt[1];
+      best = Math.min(best, Math.sqrt(ex * ex + ez * ez));
+    }
+    return best;
+  }
+  function simplify(pts, tol) {   // Douglas-Peucker für geschlossene Ringe (ohne Wiederholpunkt)
+    if (pts.length <= 4) return pts;
+    function dp(arr) {
+      if (arr.length < 3) return arr;
+      var A = arr[0], B = arr[arr.length - 1], dx = B[0] - A[0], dz = B[1] - A[1], len = Math.sqrt(dx * dx + dz * dz) || 1, mx = -1, mi = 0;
+      for (var i = 1; i < arr.length - 1; i++) {
+        var d = Math.abs((arr[i][0] - A[0]) * dz - (arr[i][1] - A[1]) * dx) / len;
+        if (d > mx) { mx = d; mi = i; }
+      }
+      if (mx > tol) return dp(arr.slice(0, mi + 1)).slice(0, -1).concat(dp(arr.slice(mi)));
+      return [A, B];
+    }
+    var far = 0, fd = -1;
+    for (var i = 1; i < pts.length; i++) {
+      var d2 = Math.pow(pts[i][0] - pts[0][0], 2) + Math.pow(pts[i][1] - pts[0][1], 2);
+      if (d2 > fd) { fd = d2; far = i; }
+    }
+    var a = dp(pts.slice(0, far + 1)), b = dp(pts.slice(far).concat([pts[0]]));
+    var r = a.slice(0, -1).concat(b.slice(0, -1));
+    return r.length >= 3 ? r : pts;
+  }
+
+  /** Overpass-JSON ("out geom") → {building, context} in Metern, Norden = oben (−z), Ursprung = Gebäude-Ecke. */
+  FmvMap.parseOsm = function (json, lat0, lon0) {
+    var kx = Math.cos(lat0 * Math.PI / 180) * 111320, kz = 110540, polys = [];
+    ((json && json.elements) || []).forEach(function (el) {
+      var rings = [];
+      if (el.type === "way" && el.geometry) rings.push(el.geometry);
+      else if (el.type === "relation" && el.members) el.members.forEach(function (m) { if (m.role === "outer" && m.geometry) rings.push(m.geometry); });
+      rings.forEach(function (g) {
+        var pts = g.map(function (q) { return [(q.lon - lon0) * kx, -(q.lat - lat0) * kz]; });
+        if (pts.length > 3 && pts[0][0] === pts[pts.length - 1][0] && pts[0][1] === pts[pts.length - 1][1]) pts.pop();
+        if (pts.length < 3) return;
+        polys.push({ pts: simplify(pts, 0.15), tags: el.tags || {}, id: el.type + "/" + el.id });
+      });
+    });
+    var home = null, home0 = [0, 0];
+    polys.forEach(function (p) { p.area = polyArea(p.pts); });
+    polys.filter(function (p) { return inPoly(home0, p.pts); }).forEach(function (p) { if (!home || p.area > home.area) home = p; });
+    if (!home) {
+      var bd = 40;
+      polys.forEach(function (p) { var d = distToPoly(home0, p.pts); if (d < bd) { bd = d; home = p; } });
+    }
+    if (!home) return { building: null, context: [], found: polys.length };
+    var minX = 1e9, minZ = 1e9;
+    home.pts.forEach(function (q) { minX = Math.min(minX, q[0]); minZ = Math.min(minZ, q[1]); });
+    var ox = 1.5 - minX, oz = 1.5 - minZ;
+    var shift = function (pts) { return pts.map(function (q) { return [Math.round((q[0] + ox) * 100) / 100, Math.round((q[1] + oz) * 100) / 100]; }); };
+    var t = home.tags, addr = [t["addr:street"], t["addr:housenumber"]].filter(Boolean).join(" ");
+    var lv = parseFloat(t["building:levels"]);
+    var building = { points: shift(home.pts), name: t.name || addr || "", levels: isNaN(lv) ? null : lv, osm_id: home.id };
+    var ctx = polys.filter(function (p) { return p !== home && p.area > 4 && distToPoly(home0, p.pts) < 150; })
+      .sort(function (a, b) { return distToPoly(home0, a.pts) - distToPoly(home0, b.pts); }).slice(0, 60)
+      .map(function (p) { return shift(p.pts); });
+    return { building: building, context: ctx, found: polys.length };
+  };
 
   window.FmvMap = FmvMap;
 })();

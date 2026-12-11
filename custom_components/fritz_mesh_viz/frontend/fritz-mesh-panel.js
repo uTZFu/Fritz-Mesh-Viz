@@ -23,10 +23,24 @@ var NET_NAMES = { wifi: "WLAN", lan: "LAN", zigbee: "Zigbee", ble: "Bluetooth", 
 var ROLE_NAMES = {
   master: "Fritz!Box (Mesh-Master)", repeater: "Mesh-Repeater", client: "Gerät", ha: "Home Assistant",
   zb_coordinator: "Zigbee-Koordinator", zb_router: "Zigbee-Router", zb_end: "Zigbee-Endgerät",
-  bt_scanner: "Bluetooth-Scanner / Proxy", ble: "Bluetooth-Gerät",
-  thread_router: "Thread-Router", thread_end: "Thread-Endgerät", thread_br: "Thread-Router / Border-Router"
+  ble_master: "Bluetooth-Master (lokaler Adapter)", ble_proxy: "Bluetooth-Proxy (entfernter Scanner)",
+  bt_scanner: "Bluetooth-Scanner", ble: "Bluetooth-Endgerät",
+  thread_br: "Thread-Border-Router", thread_leader: "Thread-Leader (Router)", thread_router: "Thread-Router", thread_end: "Thread-Endgerät"
 };
+var SUB_NAMES = { ble_master: "Bluetooth-Master", ble_proxy: "Bluetooth-Proxy", thread_br: "Thread-Border-Router", matter_bridge: "Matter-Bridge" };
+// Sichtbarkeit: diese Rollen bleiben immer eingeblendet (Rückgrat des Netzes)
 var HUB_ROLES = { master: 1, repeater: 1, ha: 1 };
+// Stufen wie in den HA-Visualisierungen: 0 = Master/Koordinator/Gateway, 1 = Router/Proxy/Repeater, 2 = Endgerät
+var TIER0 = { master: 1, ha: 1, zb_coordinator: 1, ble_master: 1, thread_br: 1 };
+var TIER1 = { repeater: 1, zb_router: 1, ble_proxy: 1, bt_scanner: 1, thread_router: 1, thread_leader: 1 };
+function nodeTier(n) {
+  if (TIER0[n.role]) return 0;
+  var sr = n.sub_roles || [];
+  if (sr.indexOf("thread_br") >= 0 || sr.indexOf("ble_master") >= 0) return 0;
+  if (TIER1[n.role] || sr.length) return 1;
+  return 2;
+}
+function isHub(n) { return nodeTier(n) < 2 || !!HUB_ROLES[n.role]; }
 var DIM = 0.08;
 var LS_KEY = "fritz_mesh_viz_filters_v3";
 
@@ -93,27 +107,33 @@ function nodeColor(n) {
   if (n.role === "master" || n.role === "repeater") return "#1565c0";
   if (n.role === "ha") return "#03a9f4";
   if (n.role === "zb_coordinator") return KEYS.zigbee.color;
-  if (n.role === "bt_scanner") return KEYS.ble.color;
+  if (n.role === "ble_master" || n.role === "ble_proxy" || n.role === "bt_scanner") return KEYS.ble.color;
+  if (n.role === "thread_br" || n.role === "thread_leader" || n.role === "thread_router") return KEYS.thread.color;
   return k.length ? KEYS[k[0]].color : "#9e9e9e";
 }
 function nodeR(n) {
   switch (n.role) {
     case "master": return 22;
     case "ha": return 18;
-    case "repeater": case "zb_coordinator": case "bt_scanner": case "thread_br": return 14;
-    case "zb_router": case "thread_router": return 10;
-    default: return n.unknown ? 6 : 8;
+    case "repeater": case "zb_coordinator": case "ble_master": case "thread_br": return 14;
+    case "zb_router": case "thread_router": case "thread_leader": case "ble_proxy": case "bt_scanner": return 11;
+    default: return nodeTier(n) < 2 ? 12 : (n.unknown ? 6 : 8);
   }
 }
+function nodeShape(n) { return nodeTier(n) === 1 ? "diamond" : "circle"; }   // Router/Proxy = Raute, Master/Endgerät = Kreis
+var SUB_ICON = { ble_proxy: "P", ble_master: "B", thread_br: "T", matter_bridge: "M" };
 function nodeIcon(n) {
   switch (n.role) {
     case "master": return "⌂";
     case "repeater": return "⤢";
     case "ha": return "HA";
     case "zb_coordinator": return "Z";
-    case "bt_scanner": return "B";
+    case "ble_master": return "B";
+    case "ble_proxy": case "bt_scanner": return "P";
     case "thread_br": return "T";
-    default: return "";
+    case "thread_leader": return "L";
+    case "thread_router": case "zb_router": return "R";
+    default: return (n.sub_roles && n.sub_roles.length && SUB_ICON[n.sub_roles[0]]) || "";
   }
 }
 function loadScript(src) {
@@ -166,8 +186,8 @@ class FritzMeshPanel extends HTMLElement {
     this._ready = false; this._svg = null; this._g = null; this._zoom = null;
     this._lg = null; this._ng = null; this._savedT = null; this._fitted = false;
     this._nd = []; this._ld = []; this._pos = {}; this._narrow = false; this._search = "";
-    this._f = { activeOnly: false, unknownBle: false, quality: false };
-    this._mode = "graph"; this._map = null; this._layout = null; this._floorSel = "all"; this._view = "3d"; this._edit = false;
+    this._f = { activeOnly: false, unknownBle: false, quality: false, matter: true, radial: false };
+    this._tool = "move"; this._mode = "graph"; this._map = null; this._layout = null; this._floorSel = "all"; this._view = "3d"; this._edit = false;
     var self = this;
     CHIPS.forEach(function (k) { self._f[k] = true; });
     this._f.unknown = true;
@@ -247,7 +267,7 @@ class FritzMeshPanel extends HTMLElement {
     if (!this._hass) return;
     this._hass.connection.sendMessagePromise({ type: "fritz_mesh_viz/get_mesh_data" })
       .then(data => {
-        this._data = data;
+        this._data = data; this._byId = null;
         KEYMAP = computeKeyMap(data.nodes || [], data.links || []);
         this._render();
         var el = this.querySelector("#lu");
@@ -280,6 +300,7 @@ class FritzMeshPanel extends HTMLElement {
       if (HUB_ROLES[n.role]) return true;
       if (f.activeOnly && !n.active) return false;
       if (n.unknown && !f.unknownBle) return false;
+      if (f.matter === false && (n.networks || []).indexOf("matter") >= 0 && !isHub(n)) return false;   // "Matter ausblenden"
       var keys = nodeKeys(n);
       if (!keys.length) return true;
       for (var i = 0; i < keys.length; i++) if (f[keys[i]] !== false) return true;
@@ -346,12 +367,16 @@ class FritzMeshPanel extends HTMLElement {
     this._sim = d3.forceSimulation(nd)
       .force("link", d3.forceLink(phys).id(d => d.id).distance(dist).strength(l => l.assumed ? 0.3 : 0.8))
       .force("charge", d3.forceManyBody().strength(d =>
-        d.role === "master" ? -1600 : HUB_ROLES[d.role] || d.role === "zb_coordinator" ? -900 : -180))
+        d.role === "master" ? -1600 : nodeTier(d) === 0 ? -900 : nodeTier(d) === 1 ? -420 : -180))
       .force("center", d3.forceCenter(W / 2, H / 2).strength(0.03))
       .force("x", d3.forceX(W / 2).strength(0.025))
       .force("y", d3.forceY(H / 2).strength(0.025))
       .force("collide", d3.forceCollide().radius(d => nodeR(d) + 14))
       .alphaDecay(0.03);
+    if (this._f.radial) {   // Ringlayout wie in den HA-Visualisierungen: Master innen, Router mittig, Endgeräte außen
+      var R = Math.min(W, H) / 2 - 40;
+      this._sim.force("radial", d3.forceRadial(d => nodeTier(d) === 0 ? 0 : nodeTier(d) === 1 ? R * 0.45 : R * 0.9, W / 2, H / 2).strength(0.12));
+    }
     if (warm) this._sim.alpha(0.3);
 
     // ── Links ────────────────────────────────────────────────────────────
@@ -396,7 +421,7 @@ class FritzMeshPanel extends HTMLElement {
     var search = this._search;
     allN.each(function (d) {
       var g = d3.select(this), r = nodeR(d);
-      var shape = d3.symbol().type(d3.symbolCircle).size(Math.PI * r * r)();
+      var shape = d3.symbol().type(nodeShape(d) === "diamond" ? d3.symbolDiamond : d3.symbolCircle).size(Math.PI * r * r * (nodeShape(d) === "diamond" ? 1.5 : 1))();
       g.select("path.body").attr("d", shape).attr("fill", nodeColor(d))
         .attr("fill-opacity", d.active ? 1 : 0.35)
         .attr("stroke", d.active ? "rgba(255,255,255,0.6)" : "#c62828")
@@ -406,7 +431,7 @@ class FritzMeshPanel extends HTMLElement {
       var keys = nodeKeys(d).filter(function (k, i, a) { return a.indexOf(k) === i; });
       var ring = g.select("g.ring");
       ring.selectAll("*").remove();
-      if (keys.length > 1 || (HUB_ROLES[d.role] && keys.length >= 1)) {
+      if (keys.length > 1 || (isHub(d) && keys.length >= 1)) {
         var arc = d3.arc().innerRadius(r + 2).outerRadius(r + 6);
         var step = 2 * Math.PI / keys.length, gap = keys.length > 1 ? 0.06 : 0;
         keys.forEach(function (k, i) {
@@ -416,7 +441,7 @@ class FritzMeshPanel extends HTMLElement {
       }
       g.select("text.icon").text(nodeIcon(d)).attr("font-size", r > 16 ? "13px" : "10px");
       var nm = d.name || d.id;
-      g.select("text.lbl").attr("dy", r + 15 + (keys.length > 1 || HUB_ROLES[d.role] ? 4 : 0))
+      g.select("text.lbl").attr("dy", r + 15 + (keys.length > 1 || isHub(d) ? 4 : 0))
         .text(nm.length > 20 ? nm.slice(0, 18) + "…" : nm)
         .style("font-weight", search && nm.toLowerCase().indexOf(search) >= 0 ? "700" : "400");
       g.attr("opacity", search && nm.toLowerCase().indexOf(search) < 0 ? 0.2 : 1);
@@ -494,19 +519,20 @@ class FritzMeshPanel extends HTMLElement {
     return {
       keys: n => nodeKeys(n),
       color: nodeColor, icon: nodeIcon, radius: nodeR,
-      isHub: n => !!HUB_ROLES[n.role],
+      isHub: isHub, shape: nodeShape,
       keyColor: k => (KEYS[k] || KEYS.host).color,
       linkKey: linkKey, linkAlpha: linkAlpha,
       onHover: (ev, d) => self._showTip(ev, d),
       onOut: () => self._hideTip(),
       onClick: d => self._click(d),
       onSelect: d => self._selectNode(d),
-      onChange: layout => self._saveLayout(layout)
+      onNotice: t => self._status2(t),
+      onChange: layout => { self._saveLayout(layout); if (self.querySelector("#dl").style.display === "flex") self._renderDevList(); }
     };
   }
 
   _renderMap(fresh) {
-    if (!this._data || !this._map) return;
+    if (!this._data || !this._map || this._map._drag) return;
     var vis = this._visible();
     var lo = this.querySelector("#lo");
     if (!vis.nodes.length) { this._showError("Keine Geräte gefunden"); return; }
@@ -524,6 +550,10 @@ class FritzMeshPanel extends HTMLElement {
     this._map.setFloor(this._floorSel);
     this._map.setView(this._view);
     this._map.setEdit(this._edit);
+    this._map.setTool(this._tool || "move");
+    var gap = this.querySelector("#mgap"); if (gap && this._layout && this._layout.gap) gap.value = this._layout.gap;
+    this._osmInfo();
+    if (this._edit && this.querySelector("#dl").style.display === "flex") this._renderDevList();
   }
 
   _selectNode(d) {
@@ -539,6 +569,63 @@ class FritzMeshPanel extends HTMLElement {
     box.querySelector("#sc").addEventListener("click", () => { box.style.display = "none"; });
   }
 
+  _hint() {
+    var el = this.querySelector("#mhint"); if (!el) return;
+    el.textContent = !this._edit ? "Ziehen = drehen, Rechtsklick = verschieben, Mausrad = zoomen"
+      : this._tool === "wall" ? "Wand: Klick setzt Punkte (Raster 0,25 m), Doppelklick oder Esc beendet · Etage muss gewählt sein"
+      : this._tool === "erase" ? "Wand anklicken zum Löschen"
+      : "Gerät/Raum ziehen · gelber Griff = Raum skalieren · blauer Griff = Etage skalieren · Etagenfläche ziehen = Etage verschieben";
+  }
+
+  _osmInfo() {
+    var q = id => this.querySelector(id), inf = this._map && this._map.buildingInfo();
+    q("#attr").style.display = inf ? "block" : "none";
+    q("#mosmx").style.display = inf ? "" : "none";
+    q("#mosm").textContent = inf ? "OSM-Umriss neu laden" : "OSM-Umriss laden";
+    if (inf) this._status2("Gebäude" + (inf.name ? " " + inf.name : "") + ": " + inf.w.toFixed(1) + " × " + inf.d.toFixed(1) + " m, " +
+      Math.round(inf.area) + " m²" + (inf.levels ? ", " + inf.levels + " Geschosse (OSM)" : ""));
+  }
+
+  _loadOsm() {
+    var cfg = (this._hass && this._hass.config) || {}, lat = cfg.latitude, lon = cfg.longitude;
+    if (typeof lat !== "number" || typeof lon !== "number") { this._status2("In Home Assistant ist kein Standort konfiguriert."); return; }
+    if (!window.confirm("Für den Gebäudeumriss werden die Koordinaten deines Zuhauses (aus Home Assistant) einmalig an den OpenStreetMap-Dienst overpass-api.de gesendet.\n\nFortfahren?")) return;
+    var query = "[out:json][timeout:25];(way[\"building\"](around:150," + lat + "," + lon + ");relation[\"building\"](around:150," + lat + "," + lon + "););out geom tags;";
+    var urls = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter"];
+    this._status2("Lade Gebäudeumriss von OpenStreetMap…");
+    var tryNext = i => {
+      if (i >= urls.length) { this._status2("OSM nicht erreichbar – Internetzugang des Browsers prüfen."); return Promise.resolve(); }
+      var ctl = window.AbortController ? new AbortController() : null, t = setTimeout(() => { if (ctl) ctl.abort(); }, 30000);
+      return fetch(urls[i], { method: "POST", body: "data=" + encodeURIComponent(query), headers: { "Content-Type": "application/x-www-form-urlencoded" }, signal: ctl ? ctl.signal : undefined })
+        .then(r => { clearTimeout(t); if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+        .then(j => {
+          var res = window.FmvMap.parseOsm(j, lat, lon);
+          if (!res.building) { this._status2("Kein Gebäude am HA-Standort gefunden (" + res.found + " Gebäude in der Nähe). Standort in HA prüfen."); return; }
+          this._map.setBuilding(res.building, res.context);
+          this._osmInfo();
+        })
+        .catch(() => { clearTimeout(t); return tryNext(i + 1); });
+    };
+    tryNext(0);
+  }
+
+  _renderDevList() {
+    var box = this.querySelector("#dll"); if (!box || !this._map) return;
+    var q = (this.querySelector("#dls").value || "").trim().toLowerCase();
+    var placed = {}; this._map.placedIds().forEach(id => { placed[id] = 1; });
+    var vis = this._visible().nodes.filter(n => !q || (n.name || n.id).toLowerCase().indexOf(q) >= 0);
+    vis.sort((a, b) => (placed[a.id] ? 1 : 0) - (placed[b.id] ? 1 : 0) || String(a.name || a.id).localeCompare(String(b.name || b.id)));
+    var html = "", lastPlaced = null, count = 0;
+    vis.forEach(n => {
+      if (count++ > 400) return;
+      var pl = !!placed[n.id];
+      if (pl !== lastPlaced) { html += '<div class="dh">' + (pl ? "Platziert" : "Noch nicht platziert (ziehen)") + "</div>"; lastPlaced = pl; }
+      html += '<div class="di" draggable="true" data-id="' + esc(n.id) + '"><span class="dd" style="background:' + nodeColor(n) + '"></span><span class="dn">' + esc(n.name || n.id) + '</span><span class="dp">' + esc(n.area || "") + "</span></div>";
+    });
+    box.innerHTML = html || '<div class="dh">Keine Geräte</div>';
+    box.querySelectorAll(".di").forEach(el => el.addEventListener("dragstart", e => { e.dataTransfer.setData("text/plain", el.getAttribute("data-id")); e.dataTransfer.effectAllowed = "move"; }));
+  }
+
   _zhaScan() {
     this._hass.callWS({ type: "zha/topology/update" })
       .then(() => this._status2("ZHA-Topologie wird aktualisiert – in ca. 1 Minute neu laden"))
@@ -549,7 +636,7 @@ class FritzMeshPanel extends HTMLElement {
     if (!this._ng) return;
     var k = this._savedT ? this._savedT.k : 1, many = this._nd.length > 40;
     this._ng.selectAll("text.lbl").attr("display", d =>
-      (!many || k >= 0.9 || HUB_ROLES[d.role] || d.role === "zb_coordinator" || d.role === "bt_scanner") ? null : "none");
+      (!many || k >= 0.9 || isHub(d)) ? null : "none");
   }
 
   _updateStatus(vis) {
@@ -594,6 +681,21 @@ class FritzMeshPanel extends HTMLElement {
     this._navigate("/config/devices/dashboard?search=" + encodeURIComponent(q));
   }
 
+  // Verbindungen eines Knotens: je Netz Anzahl + die stärksten Partner (wie die HA-Tooltips für Nachbarn/Scanner)
+  _neighbors(d) {
+    var byId = this._byId || {};
+    if (!this._byId) { this._byId = {}; ((this._data && this._data.nodes) || []).forEach(n => { this._byId[n.id] = n; }); byId = this._byId; }
+    var out = [];
+    ((this._data && this._data.links) || []).forEach(l => {
+      var a = lsrc(l), b = ltgt(l);
+      if (a !== d.id && b !== d.id) return;
+      var o = byId[a === d.id ? b : a]; if (!o || l.net === "host" && l.assumed) return;
+      out.push({ name: o.name || o.id, net: linkKey(l), l: l, q: l.lqi != null ? l.lqi / 255 : l.rssi != null ? (l.rssi + 100) / 60 : 0.5 });
+    });
+    out.sort((x, y) => y.q - x.q);
+    return out;
+  }
+
   _showTip(ev, d) {
     var tt = this.querySelector("#tt"); if (!tt) return;
     var row = (l, v) => '<div class="tr"><span class="tl">' + l + '</span><span class="tv">' + v + "</span></div>";
@@ -602,21 +704,58 @@ class FritzMeshPanel extends HTMLElement {
     var h = '<div class="tn">' + esc(d.name || d.id) + "</div>";
     var nets = nodeKeys(d).map(k =>
       '<span class="nb" style="background:' + (KEYS[k] || KEYS.host).color + '">' + esc((KEYS[k] || KEYS.host).label) + "</span>").join("");
+    if ((d.networks || []).indexOf("matter") >= 0) nets += '<span class="nb" style="background:#43a047">Matter</span>';
+    var subs = (d.sub_roles || []).map(r => SUB_NAMES[r]).filter(Boolean);
     h += sec("Ger&auml;t");
-    h += row("Typ", esc(ROLE_NAMES[d.role] || d.role));
+    h += row("Typ", esc(ROLE_NAMES[d.role] || d.role) + (subs.length ? "<br><span style='font-weight:400'>+ " + esc(subs.join(", ")) + "</span>" : ""));
     if (nets) h += row("Netze", nets);
     h += row("Status", d.active ? '<span style="color:#2e7d32">&#9679; verbunden</span>' : '<span style="color:#c62828">&#9679; getrennt / nicht verf&uuml;gbar</span>');
     if (det.ha_name && det.ha_name !== d.name) h += row("In HA", esc(det.ha_name));
-    if (d.area) h += row("Bereich", esc(d.area));
+    if (det.floor || d.area) h += row("Ort", esc([det.floor, d.area].filter(Boolean).join(" › ")));
     if (d.manufacturer) h += row("Hersteller", esc(d.manufacturer));
     if (d.model) h += row("Modell", esc(d.model));
     if (det.firmware) h += row("Firmware", esc(det.firmware));
+    if (det.hw_version) h += row("Hardware", esc(det.hw_version));
+    if (det.integrations) h += row("Integration", esc(det.integrations));
+    if (det.via) h += row("&Uuml;ber Ger&auml;t", esc(det.via));
     if (d.ip) h += row("IP", esc(d.ip));
     if (d.mac) h += row("MAC", "<code>" + esc(d.mac) + "</code>");
-    if (det.ieee) h += row("IEEE", "<code>" + esc(det.ieee) + "</code>");
-    if (det.bt_source) h += row("BT-Adresse", "<code>" + esc(det.bt_source) + "</code>");
-    if (d.lqi != null) h += row("LQI", esc(d.lqi));
-    if (d.rssi != null) h += row("RSSI", esc(d.rssi) + " dBm");
+    // Zigbee
+    if (det.ieee) {
+      h += sec("Zigbee");
+      h += row("IEEE", "<code>" + esc(det.ieee) + "</code>");
+      if (det.nwk) h += row("NWK", "<code>" + esc(det.nwk) + "</code>");
+      if (det.power_source) h += row("Strom", esc(det.power_source));
+      if (d.lqi != null) h += row("LQI", esc(d.lqi) + " / 255");
+      if (d.rssi != null) h += row("RSSI", esc(d.rssi) + " dBm");
+    }
+    // Bluetooth
+    if (det.bt_scanner || det.heard_by || det.ble_name !== undefined) {
+      h += sec("Bluetooth");
+      if (det.ble_role) h += row("Rolle", esc(det.ble_role));
+      if (det.bt_source) h += row("Adresse", "<code>" + esc(det.bt_source) + "</code>");
+      if (det.bt_adapter) h += row("Adapter", esc(det.bt_adapter));
+      if (det.scan_mode) h += row("Scan-Modus", esc(det.scan_mode));
+      if (det.ble_heard != null) h += row("H&ouml;rt Ger&auml;te", esc(det.ble_heard));
+      if (det.connectable != null) h += row("Verbindbar", det.connectable ? "ja" : "nein (nur Advertising)");
+      if (det.ble_companies) h += row("BLE-Hersteller", esc(det.ble_companies));
+      if (d.rssi != null && !det.ieee) h += row("Bester RSSI", esc(d.rssi) + " dBm");
+      if (det.last_seen_s != null) h += row("Zuletzt gesehen", det.last_seen_s < 90 ? "vor " + det.last_seen_s + " s" : "vor " + Math.round(det.last_seen_s / 60) + " min");
+      (det.heard_by || []).slice(0, 4).forEach(hb => { h += row("&#8627; " + esc(hb.scanner), hb.rssi != null ? esc(hb.rssi) + " dBm" : "&ndash;"); });
+    }
+    // Thread / Matter
+    if (det.thread_role || det.matter_node_id != null) {
+      h += sec("Thread / Matter");
+      if (det.thread_role) h += row("Thread-Rolle", esc(det.thread_role));
+      if (det.matter_node_id != null) h += row("Matter-Node", esc(det.matter_node_id) + " (" + esc(det.matter_network || "?") + ")");
+      if (det.bridge) h += row("Bridge", "ja");
+      if (det.thread_network) h += row("Netzwerk", esc(det.thread_network));
+      if (det.thread_version) h += row("Thread-Version", esc(det.thread_version));
+      if (det.thread_ext) h += row("Ext-Adresse", "<code>" + esc(det.thread_ext) + "</code>");
+      if (det.thread_rloc16) h += row("RLOC16", "<code>" + esc(det.thread_rloc16) + "</code>");
+      if (det.thread_channel != null) h += row("Kanal", esc(det.thread_channel));
+      if (det.mdns_host) h += row("mDNS-Host", esc(det.mdns_host));
+    }
     if (det.hint) h += row("Hinweis", esc(det.hint));
     if (d.active && d.all_bands && d.all_bands.length) {
       h += sec("WLAN / LAN");
@@ -625,6 +764,19 @@ class FritzMeshPanel extends HTMLElement {
         h += '<div class="tr"><span class="tl" style="color:' + KEYS[k].color + '">&#9679; ' + esc(b.desc || b.band) + "</span>"
           + '<span class="tv">&#8595;' + b.speed_rx + " &#8593;" + b.speed_tx + " Mbit/s</span></div>";
       });
+    }
+    var nb = this._neighbors(d);
+    if (nb.length) {
+      h += sec("Verbindungen (" + nb.length + ")");
+      nb.slice(0, 6).forEach(x => {
+        var q = [];
+        if (x.l.lqi != null) q.push("LQI " + x.l.lqi);
+        if (x.l.rssi != null) q.push(x.l.rssi + " dBm");
+        if (x.l.band) q.push(x.l.band === "LAN" ? "LAN" : x.l.band + " GHz");
+        h += '<div class="tr"><span class="tl" style="color:' + (KEYS[x.net] || KEYS.host).color + ';overflow:hidden;text-overflow:ellipsis;max-width:150px">&#9679; ' + esc(x.name) + "</span>"
+          + '<span class="tv">' + esc(q.join(" · ") || (KEYS[x.net] || KEYS.host).label) + "</span></div>";
+      });
+      if (nb.length > 6) h += row("&hellip;", "+" + (nb.length - 6) + " weitere");
     }
     h += '<div class="tk">' + (d.ha_device_id ? "Klicken &#8594; Ger&auml;t in Home Assistant &ouml;ffnen" : "Klicken &#8594; in Home Assistant suchen") + "</div>";
     tt.innerHTML = h;
@@ -635,7 +787,7 @@ class FritzMeshPanel extends HTMLElement {
     var tt = this.querySelector("#tt"); if (!tt) return;
     var r = this.querySelector("#gw").getBoundingClientRect();
     var x = ev.clientX - r.left + 16, y = ev.clientY - r.top - 10;
-    if (x + 280 > r.width) x = Math.max(4, ev.clientX - r.left - 290);
+    if (x + 310 > r.width) x = Math.max(4, ev.clientX - r.left - 320);
     if (y + tt.offsetHeight > r.height) y = Math.max(4, r.height - tt.offsetHeight - 4);
     tt.style.left = x + "px"; tt.style.top = y + "px";
   }
@@ -682,6 +834,13 @@ class FritzMeshPanel extends HTMLElement {
       this._saveFilters(); this._render();
     });
     if (q("#cq")) q("#cq").classList.toggle("on", !!this._f.quality);
+    on("#cm", () => { this._f.matter = !this._f.matter; q("#cm").classList.toggle("on", this._f.matter); this._saveFilters(); this._render(); });
+    q("#cm").classList.toggle("on", this._f.matter !== false);
+    on("#cr", () => {
+      this._f.radial = !this._f.radial; q("#cr").classList.toggle("on", this._f.radial); this._saveFilters();
+      this._fitted = false; this._render();
+    });
+    q("#cr").classList.toggle("on", !!this._f.radial);
     on("#mv", () => {
       this._view = this._view === "3d" ? "top" : "3d";
       q("#mv").textContent = this._view === "3d" ? "Draufsicht" : "3D-Ansicht";
@@ -693,13 +852,42 @@ class FritzMeshPanel extends HTMLElement {
     on("#me", () => {
       this._edit = !this._edit;
       q("#me").classList.toggle("on", this._edit);
-      q("#mrst").style.display = this._edit ? "" : "none";
+      q("#mtools").style.display = this._edit ? "flex" : "none";
       q("#sel").style.display = "none";
+      if (!this._edit) { q("#dl").style.display = "none"; q("#mdl").classList.remove("on"); }
       if (this._map) this._map.setEdit(this._edit);
       if (this._edit && this._view !== "top") { this._view = "top"; q("#mv").textContent = "3D-Ansicht"; if (this._map) this._map.setView("top"); }
+      this._hint();
     });
     if (!admin && q("#me")) q("#me").style.display = "none";
-    on("#mrst", () => { if (window.confirm("Gesamtes Layout (Räume und Geräte-Positionen) zurücksetzen?") && this._map) this._map.resetLayout(); });
+    ["move", "wall", "erase"].forEach(t => on("#t-" + t, () => {
+      this._tool = t;
+      ["move", "wall", "erase"].forEach(x => q("#t-" + x).classList.toggle("on", x === t));
+      if (this._map) this._map.setTool(t);
+      this._hint();
+    }));
+    var gap = q("#mgap");
+    if (gap) gap.addEventListener("change", () => { if (this._map) this._map.setGap(parseFloat(gap.value)); });
+    on("#mdl", () => {
+      var dl = q("#dl"), open = dl.style.display !== "flex";
+      dl.style.display = open ? "flex" : "none"; q("#mdl").classList.toggle("on", open);
+      if (open) this._renderDevList();
+    });
+    var dls = q("#dls");
+    if (dls) dls.addEventListener("input", () => this._renderDevList());
+    on("#mosm", () => this._loadOsm());
+    on("#mosmx", () => { if (this._map && window.confirm("OSM-Umriss und Umgebung entfernen?")) { this._map.clearBuilding(); this._osmInfo(); } });
+    on("#mrst", () => { if (window.confirm("Räume, Etagen, Wände und Geräte-Positionen zurücksetzen? (OSM-Umriss bleibt)") && this._map) this._map.resetLayout(); });
+    var mw = q("#mw");
+    if (mw) {
+      mw.addEventListener("dragover", e => { if (this._edit) e.preventDefault(); });
+      mw.addEventListener("drop", e => {
+        e.preventDefault();
+        var id = e.dataTransfer && e.dataTransfer.getData("text/plain");
+        if (id && this._map && !this._map.dropNode(id, e.clientX, e.clientY)) this._status2("Bitte auf eine Etage ablegen");
+        else this._renderDevList();
+      });
+    }
     on("#zscan", () => this._zhaScan());
     var s = q("#search");
     if (s) s.addEventListener("input", () => { this._search = s.value.trim().toLowerCase(); this._render(); });
@@ -726,7 +914,7 @@ class FritzMeshPanel extends HTMLElement {
 #search{margin-left:auto;padding:5px 10px;border-radius:16px;border:1px solid var(--divider-color,#e0e0e0);background:var(--primary-background-color);color:var(--primary-text-color);font-size:12px;min-width:120px}
 #gw{flex:1;min-height:200px;position:relative;overflow:hidden;background:var(--primary-background-color)}
 #lo{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:15px;color:var(--secondary-text-color);z-index:5;padding:20px;text-align:center}
-#tt{position:absolute;display:none;background:var(--card-background-color,#fff);border:1px solid var(--divider-color,#ddd);border-radius:8px;pointer-events:none;box-shadow:0 4px 20px rgba(0,0,0,.2);width:270px;z-index:50;overflow:hidden;font-size:12.5px;line-height:1.5}
+#tt{position:absolute;display:none;background:var(--card-background-color,#fff);border:1px solid var(--divider-color,#ddd);border-radius:8px;pointer-events:none;box-shadow:0 4px 20px rgba(0,0,0,.2);width:300px;z-index:50;overflow:hidden;font-size:12.5px;line-height:1.5}
 .tn{padding:10px 12px 6px;font-size:15px;font-weight:600;border-bottom:1px solid var(--divider-color,#eee);word-break:break-word}
 .ts{padding:5px 12px 3px;font-size:10px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--secondary-text-color);border-top:1px solid var(--divider-color,#eee)}
 .tr{display:flex;justify-content:space-between;align-items:center;padding:3px 12px;gap:8px}
@@ -736,6 +924,16 @@ class FritzMeshPanel extends HTMLElement {
 .nb{display:inline-block;color:#fff;border-radius:8px;padding:0 6px;margin-left:3px;font-size:10.5px}
 .tk{padding:7px 12px;border-top:1px solid var(--divider-color,#eee);text-align:center;font-size:11.5px;color:var(--primary-color);font-weight:500}
 .sb{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:5px 12px;font-size:11.5px;color:var(--secondary-text-color);border-top:1px solid var(--divider-color,#e0e0e0);background:var(--card-background-color);flex-shrink:0}
+#dl{position:absolute;right:0;top:0;bottom:0;width:250px;background:var(--card-background-color,#fff);border-left:1px solid var(--divider-color,#ddd);z-index:30;display:none;flex-direction:column}
+#dl input{margin:8px;padding:5px 10px;border-radius:14px;border:1px solid var(--divider-color,#ddd);background:var(--primary-background-color);color:var(--primary-text-color);font-size:12px}
+#dll{flex:1;overflow:auto;padding:0 6px 8px}
+.di{display:flex;align-items:center;gap:6px;padding:4px 8px;border-radius:6px;cursor:grab;font-size:12px;user-select:none}
+.di:hover{background:var(--secondary-background-color,rgba(0,0,0,.06))}
+.di .dd{width:9px;height:9px;border-radius:50%;flex-shrink:0}
+.di .dn{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.di .dp{font-size:10px;color:var(--secondary-text-color)}
+.dh{padding:4px 8px;font-size:10px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--secondary-text-color)}
+#attr{position:absolute;right:6px;bottom:4px;z-index:25;font-size:10px;color:var(--secondary-text-color);display:none;pointer-events:none;background:rgba(255,255,255,.6);padding:0 4px;border-radius:3px}
 .seg{display:flex;gap:2px}
 .seg .tbb.on{background:rgba(255,255,255,.4);font-weight:600}
 #mf{padding:3px 6px;border-radius:8px;border:1px solid var(--divider-color,#e0e0e0);background:var(--primary-background-color);color:var(--primary-text-color)}
@@ -758,6 +956,8 @@ class FritzMeshPanel extends HTMLElement {
     <span class="sep"></span>
     ${chips}
     <button class="chip" id="cu">Unbekannte BLE</button>
+    <button class="chip on" id="cm" title="Matter-Ger&auml;te ein-/ausblenden (Matter l&auml;uft &uuml;ber WLAN, Thread oder LAN)"><span class="cd" style="background:#fdd835"></span>Matter</button>
+    <button class="chip" id="cr" title="Ringlayout: Master innen, Router mittig, Endger&auml;te au&szlig;en (wie die HA-Visualisierungen)">Ringlayout</button>
     <button class="chip" id="cq" title="Zigbee/Bluetooth-Verbindungen nach Signalqualit&auml;t einf&auml;rben (wie in der HA-Visualisierung)">Signalqualit&auml;t</button>
     <button class="chip on" id="zscan" title="ZHA-Nachbartabellen neu einlesen (wie in der ZHA-Visualisierung)" style="opacity:1">ZHA-Scan</button>
     <input id="search" type="search" placeholder="Suchen…">
@@ -765,12 +965,24 @@ class FritzMeshPanel extends HTMLElement {
   <div class="fb" id="mb" style="display:none">
     <label style="font-size:12px">Etage <select id="mf"><option value="all">Alle Etagen</option></select></label>
     <button class="chip on" id="mv" style="opacity:1">Draufsicht</button>
-    <button class="chip" id="me" title="R&auml;ume und Ger&auml;te per Drag &amp; Drop verschieben">Bearbeiten</button>
-    <button class="chip" id="mrst" style="display:none">Layout zur&uuml;cksetzen</button>
-    <span style="font-size:11.5px;color:var(--secondary-text-color)">Ziehen = drehen, Rechtsklick = verschieben, Mausrad = zoomen</span>
+    <button class="chip" id="me" title="R&auml;ume, Etagen und Ger&auml;te per Drag &amp; Drop verschieben und skalieren">Bearbeiten</button>
+    <span id="mtools" style="display:none;align-items:center;gap:6px;flex-wrap:wrap">
+      <span class="sep"></span>
+      <button class="chip on" id="t-move" style="opacity:1" title="Ger&auml;te, R&auml;ume (gelber Griff) und Etagen (blauer Griff, Fl&auml;che ziehen) verschieben/skalieren">Verschieben</button>
+      <button class="chip" id="t-wall" title="Klick = Wandpunkt, Doppelklick/Esc = beenden (Etage w&auml;hlen)">Wand zeichnen</button>
+      <button class="chip" id="t-erase" title="Wand anklicken zum L&ouml;schen">Wand l&ouml;schen</button>
+      <label style="font-size:12px" title="Abstand zwischen den Etagen in der 3D-Ansicht">Abstand <input type="range" id="mgap" min="4" max="24" step="1" value="10" style="vertical-align:middle;width:80px"></label>
+      <button class="chip" id="mdl">Ger&auml;teliste</button>
+      <button class="chip" id="mosm" title="Geb&auml;udeumriss aus OpenStreetMap (nach Best&auml;tigung)">OSM-Umriss laden</button>
+      <button class="chip" id="mosmx" style="display:none">Umriss entfernen</button>
+      <button class="chip" id="mrst">Layout zur&uuml;cksetzen</button>
+    </span>
+    <span id="mhint" style="font-size:11.5px;color:var(--secondary-text-color)">Ziehen = drehen, Rechtsklick = verschieben, Mausrad = zoomen</span>
   </div>
   <div id="gw">
     <div id="mw" style="display:none;position:absolute;inset:0"></div>
+    <div id="dl"><input id="dls" type="search" placeholder="Ger&auml;t suchen…"><div id="dll"></div></div>
+    <div id="attr">&copy; OpenStreetMap-Mitwirkende (ODbL)</div>
     <div id="sel"></div>
     <div id="lo">Lade Netzwerkdaten…</div>
     <div id="tt"></div>

@@ -84,7 +84,7 @@ class Graph:
             node = self.nodes[node_id] = {
                 "id": node_id, "name": node_id, "role": "client", "networks": [],
                 "active": True, "ip": "", "mac": "", "model": "", "manufacturer": "",
-                "area": "", "ha_device_id": None, "details": {},
+                "area": "", "ha_device_id": None, "details": {}, "sub_roles": [],
             }
             fields.setdefault("name", node_id)
         for net in networks or []:
@@ -101,6 +101,12 @@ class Graph:
         if node.get("ha_device_id"):
             self._by_ha.setdefault(node["ha_device_id"], node["id"])
         return node
+
+    def add_sub_role(self, node_id: str | None, sub_role: str) -> None:
+        """Zusatzrolle (z.B. Bluetooth-Proxy, Thread-Border-Router) an bestehendem Knoten."""
+        nid = self.resolve(node_id)
+        if nid and sub_role not in self.nodes[nid]["sub_roles"]:
+            self.nodes[nid]["sub_roles"].append(sub_role)
 
     def merge_into(self, key: str, target_id: str, networks: list[str], **fields) -> dict:
         """Fremdschlüssel (z.B. zb:<ieee>) auf vorhandenen Knoten umbiegen."""
@@ -383,31 +389,76 @@ def add_zha(hass: HomeAssistant, graph: Graph, idx: HaIndex, ha_id: str) -> str:
     return f"{len(infos)} Geräte"
 
 
+BLE_COMPANIES = {
+    0x004C: "Apple", 0x0006: "Microsoft", 0x0075: "Samsung", 0x00E0: "Google", 0x0087: "Garmin",
+    0x0059: "Nordic Semiconductor", 0x02E1: "Victron Energy", 0x0499: "Ruuvi Innovations",
+    0x0157: "Xiaomi", 0x038F: "Xiaomi", 0x06D5: "Eve Systems", 0x0131: "Cypress", 0x004F: "Apple (Accessory)",
+}
+MAX_SCANNERS_PER_DEVICE = 3
+
+
 def add_bluetooth(hass: HomeAssistant, graph: Graph, idx: HaIndex, ha_id: str) -> str:
+    """Bluetooth: Master (lokaler Adapter), Proxys (ESPHome/Shelly …), Endgeräte.
+
+    Bluetooth LE kennt kein Routing. Die Rollen folgen deshalb der Funktion in HA:
+    * ble_master – Bluetooth-Adapter von Home Assistant selbst
+    * ble_proxy  – entfernter Scanner (Bluetooth-Proxy), reicht Advertisements weiter
+    * ble        – Endgerät; jede Verbindung ist ein Scanner, der das Gerät hört (mit RSSI)
+    """
     if "bluetooth" not in hass.config.components:
         return "nicht eingerichtet"
+    import time
+
     from homeassistant.components import bluetooth
 
     scanners = bluetooth.async_current_scanners(hass)
     scanner_ids: dict[str, str] = {}
+    scanner_names: dict[str, str] = {}
+    local_n = proxy_n = 0
     for sc in scanners:
         source = norm_mac(sc.source)
         key = "bt:" + source
         ha_dev = idx.by_bt.get(source) or idx.by_mac.get(source)
         local = str(getattr(sc, "adapter", "")).startswith("hci")
+        local_n += local
+        proxy_n += not local
         desc = idx.describe(ha_dev)
         target = graph.node_for_ha(ha_dev) or graph.resolve("mac:" + source)
+        mode = getattr(sc, "current_mode", None)
+        try:
+            heard_n = len(sc.discovered_devices)
+        except Exception:  # noqa: BLE001
+            heard_n = None
         fields = dict(name=sc.name, manufacturer=desc.get("manufacturer"), model=desc.get("model"),
                       area=desc.get("area"), ha_device_id=ha_dev,
                       details={"bt_scanner": True, "bt_adapter": getattr(sc, "adapter", ""),
-                               "bt_source": fmt_mac(source), "connectable": sc.connectable})
+                               "bt_source": fmt_mac(source), "connectable": sc.connectable,
+                               "scan_mode": str(getattr(mode, "value", mode) or ""),
+                               "ble_heard": heard_n,
+                               "ble_role": "Master (lokaler Adapter)" if local else "Proxy (entfernter Scanner)"})
+        role = "ble_master" if local else "ble_proxy"
         if target:
             graph.merge_into(key, target, [NET_BLE], **fields)
+            graph.add_sub_role(target, role)
         else:
-            graph.add(key, [NET_BLE], role="bt_scanner", **fields)
+            graph.add(key, [NET_BLE], role=role, **fields)
         if local:
             graph.link(ha_id, key, NET_HOST, desc="lokaler Bluetooth-Adapter")
         scanner_ids[source] = key
+        scanner_names[key] = sc.name
+
+    # Wer hört welches Gerät? Pro Scanner die Liste seiner Geräte (wie die HA-Visualisierung)
+    heard: dict[str, list[tuple[str, int | None, float | None]]] = {}
+    for sc in scanners:
+        skey = scanner_ids.get(norm_mac(sc.source))
+        try:
+            items = dict(sc.discovered_devices_and_advertisement_data)
+            stamps = dict(getattr(sc, "discovered_device_timestamps", {}) or {})
+        except Exception:  # noqa: BLE001
+            continue
+        for addr, (_dev, adv) in items.items():
+            heard.setdefault(norm_mac(addr), []).append(
+                (skey, _num(getattr(adv, "rssi", None)), stamps.get(addr)))
 
     infos = list(bluetooth.async_discovered_service_info(hass, connectable=False))
     known, unknown = [], []
@@ -419,21 +470,95 @@ def add_bluetooth(hass: HomeAssistant, graph: Graph, idx: HaIndex, ha_id: str) -
         (known if ha_dev else unknown).append((si, ha_dev))
     unknown.sort(key=lambda x: x[0].rssi or -200, reverse=True)
 
+    now = time.monotonic()
     for si, ha_dev in known + [(s, None) for s, _ in unknown[:MAX_UNKNOWN_BLE]]:
         addr = norm_mac(si.address)
         key = "ble:" + addr
         desc = idx.describe(ha_dev)
+        hearers = sorted(heard.get(addr) or [(scanner_ids.get(norm_mac(si.source)), _num(si.rssi), None)],
+                         key=lambda h: h[1] if h[1] is not None else -200, reverse=True)
+        hearers = [h for h in hearers if h[0]]
+        best = hearers[0][1] if hearers else _num(si.rssi)
+        companies = [BLE_COMPANIES.get(k, f"0x{k:04X}") for k in (getattr(si, "manufacturer_data", None) or {})]
+        try:
+            age = round(now - float(si.time))
+        except (TypeError, ValueError):
+            age = None
         fields = dict(name=desc.get("ha_name") or si.name or fmt_mac(addr), mac=fmt_mac(addr),
-                      manufacturer=desc.get("manufacturer"), model=desc.get("model"),
-                      area=desc.get("area"), ha_device_id=ha_dev, rssi=_num(si.rssi),
-                      unknown=ha_dev is None, details={"ble_name": si.name})
+                      manufacturer=desc.get("manufacturer") or (companies[0] if companies else None),
+                      model=desc.get("model"), area=desc.get("area"), ha_device_id=ha_dev,
+                      rssi=best, unknown=ha_dev is None,
+                      details={"ble_name": si.name, "connectable": si.connectable,
+                               "last_seen_s": age, "ble_companies": ", ".join(companies),
+                               "ble_services": len(getattr(si, "service_uuids", None) or []),
+                               "heard_by": [{"scanner": scanner_names.get(h[0], h[0]), "rssi": h[1]}
+                                            for h in hearers[:6]]})
         target = graph.node_for_ha(ha_dev)
         if target:
             graph.merge_into(key, target, [NET_BLE], **fields)
         else:
             graph.add(key, [NET_BLE], role="ble", **fields)
-        graph.link(scanner_ids.get(norm_mac(si.source)), key, NET_BLE, rssi=_num(si.rssi))
-    return f"{len(scanners)} Scanner, {len(known)} bekannte + {len(unknown)} unbekannte Geräte"
+        for skey, rssi, _ts in hearers[:MAX_SCANNERS_PER_DEVICE]:
+            graph.link(skey, key, NET_BLE, rssi=rssi)
+    return (f"{local_n} Master, {proxy_n} Proxys, {len(known)} bekannte + {len(unknown)} unbekannte Geräte")
+
+
+async def read_thread_routers(hass: HomeAssistant) -> list:
+    """Thread-Border-Router aus dem mDNS-Cache (_meshcop._udp) – dieselbe Quelle wie HAs Thread-Seite."""
+    try:
+        from homeassistant.components import zeroconf
+        from homeassistant.components.thread import discovery as td
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.debug("Thread-Discovery nicht verfügbar: %s", exc)
+        return []
+    aiozc = await zeroconf.async_get_async_instance(hass)
+    return list(td.async_read_zeroconf_cache(aiozc))
+
+
+def add_thread_routers(graph: Graph, idx: HaIndex, ha_id: str, routers: list) -> str:
+    """Border-Router (HomePod, Nest Hub, Aqara, OTBR …) als Thread-Knoten.
+
+    Gerät und Border-Router sind dasselbe Gerät mit zwei Funkschnittstellen: Der
+    Abgleich mit dem Fritz!Box-Client läuft über die IP-Adresse (mDNS) bzw. den Hostnamen.
+    """
+    merged = created = 0
+    for r in routers:
+        ext = str(r.extended_address or "").lower()
+        if not ext:
+            continue
+        key = "th:" + ext
+        vendor = r.vendor_name or r.brand or ""
+        model = r.model_name or ""
+        name = " ".join(x for x in (vendor, model) if x) or r.instance_name
+        v4 = [a for a in r.addresses if ":" not in a]
+        target = None
+        for addr in v4:
+            target = graph.resolve("ip:" + addr)
+            if target:
+                break
+        if not target and r.server:
+            host = r.server.rstrip(".").lower()
+            short = host.split(".")[0]
+            target = graph.node_for_ha(idx.by_host.get(host))
+            if not target:
+                for n in graph.nodes.values():
+                    if n["name"].lower() in (host, short):
+                        target = n["id"]
+                        break
+        details = {"thread_role": "Border-Router", "thread_network": r.network_name,
+                   "thread_version": r.thread_version, "thread_ext": ext,
+                   "border_agent_id": r.border_agent_id,
+                   "thread_addresses": ", ".join(r.addresses[:4]), "mdns_host": (r.server or "").rstrip(".")}
+        if target:
+            graph.merge_into(key, target, [NET_THREAD], manufacturer=vendor, model=model, details=details)
+            graph.add_sub_role(target, "thread_br")
+            merged += 1
+        else:
+            graph.add(key, [NET_THREAD], name=name, role="thread_br", manufacturer=vendor, model=model,
+                      ip=v4[0] if v4 else "", details=details)
+            graph.link(ha_id, key, NET_HOST, desc="Border-Router im Netzwerk (angenommen)", assumed=True)
+            created += 1
+    return f"{len(routers)} Border-Router ({merged} mit Fritz!Box-Gerät verknüpft)" if routers else "keine Border-Router gefunden"
 
 
 def add_matter(hass: HomeAssistant, graph: Graph, idx: HaIndex, ha_id: str) -> str:
@@ -449,6 +574,7 @@ def add_matter(hass: HomeAssistant, graph: Graph, idx: HaIndex, ha_id: str) -> s
     last_error = ""
     ext_to_key: dict[str, str] = {}
     neighbors: list[tuple[str, Any]] = []
+    route_tables: list[tuple[str, Any]] = []
     thread_name = ""
 
     for dev in list(idx.dev_reg.devices.values()):
@@ -467,6 +593,7 @@ def add_matter(hass: HomeAssistant, graph: Graph, idx: HaIndex, ha_id: str) -> s
             continue
         key = f"mt:{node.node_id}"
         seen[node.node_id] = key
+        is_bridge = bool(node.is_bridge_device)
 
         net, hw = "unknown", ""
         for itf in node.get_attribute_value(
@@ -484,21 +611,38 @@ def add_matter(hass: HomeAssistant, graph: Graph, idx: HaIndex, ha_id: str) -> s
             hw = _hw_hex(itf.hardwareAddress)
             break
 
-        role, tcl = "client", None
+        role, tcl, ext, extra = "client", None, "", {}
         if net == "thread":
             tcl = node.get_cluster(0, Clusters.ThreadNetworkDiagnostics)
             rr = getattr(tcl, "routingRole", None) if tcl else None
-            role = "thread_router" if rr in (role_enum.kLeader, role_enum.kRouter) else "thread_end"
+            if rr == role_enum.kLeader:
+                role, rr_text = "thread_leader", "Leader"
+            elif rr == role_enum.kRouter:
+                role, rr_text = "thread_router", "Router"
+            elif rr == role_enum.kReed:
+                role, rr_text = "thread_end", "Router-fähiges Endgerät (REED)"
+            elif rr == role_enum.kSleepyEndDevice:
+                role, rr_text = "thread_end", "Schlafendes Endgerät (SED)"
+            else:
+                role, rr_text = "thread_end", "Endgerät"
+            ext_raw = getattr(tcl, "extAddress", None) if tcl else None
+            if isinstance(ext_raw, int) and ext_raw:
+                ext = f"{ext_raw:016x}"
+            extra = {"thread_role": rr_text, "thread_ext": ext,
+                     "thread_rloc16": (f"0x{int(tcl.rloc16):04X}" if tcl and getattr(tcl, "rloc16", None) is not None else None),
+                     "thread_channel": getattr(tcl, "channel", None) if tcl else None,
+                     "thread_partition": getattr(tcl, "partitionId", None) if tcl else None}
             if tcl is not None and isinstance(getattr(tcl, "networkName", None), (str, bytes)):
                 nm = tcl.networkName
                 thread_name = nm.decode("utf-8", "replace") if isinstance(nm, bytes) else nm
+                extra["thread_network"] = thread_name
 
         desc = idx.describe(dev.id)
         fields = dict(name=desc.get("ha_name") or node.name or key, ha_device_id=dev.id,
                       manufacturer=desc.get("manufacturer"), model=desc.get("model"),
                       area=desc.get("area"), active=bool(node.available),
                       details={"matter_node_id": node.node_id, "matter_network": net,
-                               "bridge": bool(node.is_bridge_device)})
+                               "bridge": bool(node.is_bridge_device), **extra})
         if net in ("wifi", "ethernet"):
             target = graph.node_for_ha(dev.id) or graph.resolve("mac:" + hw)
             if not target:
@@ -510,37 +654,71 @@ def add_matter(hass: HomeAssistant, graph: Graph, idx: HaIndex, ha_id: str) -> s
                 graph.merge_into(key, target, nets, **fields)
             else:
                 graph.add(key, nets, role="client", mac=fmt_mac(hw), **fields)
+            if is_bridge:
+                graph.add_sub_role(key, "matter_bridge")
         else:
             nets = [NET_THREAD, "matter"] if net == "thread" else ["matter"]
             graph.add(key, nets, role=role, mac=fmt_mac(hw), **fields)
-            if hw:
-                ext_to_key[hw] = key
+            for e in {ext, hw} - {""}:
+                ext_to_key[e] = key
+            if is_bridge:
+                graph.add_sub_role(key, "matter_bridge")
+            if tcl is not None:
+                route_tables.append((key, tcl))
             for nb in (getattr(tcl, "neighborTable", None) or []) if tcl else []:
                 neighbors.append((key, nb))
 
     for key, nb in neighbors:
         ext = f"{int(getattr(nb, 'extAddress', 0) or 0):016x}"
-        other = ext_to_key.get(ext)
+        other = ext_to_key.get(ext) or graph.resolve("th:" + ext)
+        child = bool(getattr(nb, "isChild", False))
         if not other:
             other = "th:" + ext
-            graph.add(other, [NET_THREAD], name=f"Thread-Router …{ext[-4:].upper()}",
-                      role="thread_br", mac=fmt_mac(ext),
-                      details={"hint": "Nicht in Matter bekannt – vermutlich Border-Router"})
+            full = bool(getattr(nb, "fullThreadDevice", True))
+            graph.add(other, [NET_THREAD], name=f"Thread-{'Router' if (full and not child) else 'Gerät'} …{ext[-4:].upper()}",
+                      role="thread_router" if (full and not child) else "thread_end", mac=fmt_mac(ext),
+                      details={"thread_ext": ext, "thread_role": "Router (nicht in Matter bekannt)" if (full and not child) else "Endgerät (nicht in Matter bekannt)",
+                               "hint": "Nicht in Matter bekannt – z. B. Border-Router oder Gerät eines anderen Ökosystems"})
             ext_to_key[ext] = other
         graph.link(key, other, NET_THREAD, lqi=_num(getattr(nb, "lqi", None)),
                    rssi=_num(getattr(nb, "averageRssi", None)),
-                   relationship="Child" if getattr(nb, "isChild", False) else "Neighbor")
+                   relationship="Child" if child else "Neighbor")
 
-    # Unbekannte Thread-Router sind meist Border-Router → Verbindung zu HA (angenommen)
+    # Router-zu-Router-Verbindungen (Routentabelle) mit LQI in beide Richtungen
+    for key, tcl in route_tables:
+        for rt in (getattr(tcl, "routeTable", None) or []):
+            if not getattr(rt, "linkEstablished", True):
+                continue
+            ext = f"{int(getattr(rt, 'extAddress', 0) or 0):016x}"
+            other = ext_to_key.get(ext) or graph.resolve("th:" + ext)
+            if other and other != key:
+                lqi = max(int(getattr(rt, "lqiIn", 0) or 0), int(getattr(rt, "lqiOut", 0) or 0)) * 85  # 0..3 → ~0..255
+                graph.link(key, other, NET_THREAD, lqi=min(255, lqi) or None, relationship="Router")
+
+    # Unbekannte Thread-Router/-Geräte: Verbindung zu HA nur annehmen, wenn sie sonst nirgends hängen
     for ext, k in ext_to_key.items():
-        if k.startswith("th:"):
-            graph.link(ha_id, k, NET_HOST, desc="Border-Router (angenommen)", assumed=True)
+        nid = graph.resolve(k)
+        if k.startswith("th:") and nid and not graph.has_link(nid) and NET_THREAD in graph.nodes[nid]["networks"]:
+            graph.link(ha_id, k, NET_HOST, desc="Thread-Router (angenommen)", assumed=True)
 
     # Thread-Geräte ohne Nachbarinformationen an ein Sammel-Netz hängen
     orphans = [k for k in set(ext_to_key.values()) | {v for v in seen.values()}
                if (nid := graph.resolve(k)) and NET_THREAD in graph.nodes[nid]["networks"]
                and not graph.has_link(nid, NET_THREAD)]
-    if orphans:
+    brs = [n for n in graph.nodes.values()
+           if (n["role"] == "thread_br" or "thread_br" in n["sub_roles"]) and n["id"] != "thread_net"
+           and NET_THREAD in n["networks"]]
+    same = [n for n in brs if thread_name and n["details"].get("thread_network") == thread_name]
+    brs = same or brs
+    br_ids = {b["id"] for b in brs}
+    orphans = [k for k in orphans if graph.resolve(k) not in br_ids]
+    if orphans and brs:
+        # Geräte ohne Nachbartabelle hängen an einem echten Border-Router (angenommen)
+        for k in orphans:
+            nid = graph.resolve(k)
+            if nid and nid != brs[0]["id"]:
+                graph.link(brs[0]["id"], nid, NET_THREAD, assumed=True)
+    elif orphans:
         tn = "thread_net"
         graph.add(tn, [NET_THREAD], name=f"Thread-Netz {thread_name}".strip(), role="thread_br")
         graph.link(ha_id, tn, NET_HOST, desc="über Matter-Server / Border-Router", assumed=True)
@@ -590,6 +768,12 @@ async def build_graph(hass: HomeAssistant, fritz: dict | None, fritz_status: str
         except Exception as exc:  # noqa: BLE001
             _LOGGER.debug("Tracker-Fallback: %s", exc)
 
+    try:
+        routers = await read_thread_routers(hass)
+        sources["thread"] = add_thread_routers(graph, idx, ha_id, routers)
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.warning("Thread-Border-Router nicht lesbar: %s", exc, exc_info=True)
+        sources["thread"] = f"Fehler: {exc}"
     for name, func in (("zha", add_zha), ("bluetooth", add_bluetooth), ("matter", add_matter)):
         try:
             sources[name] = func(hass, graph, idx, ha_id)
@@ -618,6 +802,18 @@ def add_spatial(hass: HomeAssistant, graph: Graph) -> dict:
         area = areas.get(dev.area_id) if dev and dev.area_id else None
         node["area_id"] = area.id if area else ""
         node["floor_id"] = (area.floor_id or "") if area else ""
+        if dev:
+            det = node["details"]
+            floor = floor_reg.async_get_floor(area.floor_id) if area and area.floor_id else None
+            extra = {
+                "firmware": dev.sw_version, "hw_version": dev.hw_version,
+                "floor": floor.name if floor else "",
+                "integrations": ", ".join(sorted({i[0] for i in dev.identifiers})),
+                "via": (dev_reg.async_get(dev.via_device_id).name or "") if dev.via_device_id and dev_reg.async_get(dev.via_device_id) else "",
+            }
+            for k, v in extra.items():
+                if v and not det.get(k):
+                    det[k] = v
     floors = [
         {"id": f.floor_id, "name": f.name, "level": f.level if f.level is not None else 0}
         for f in floor_reg.async_list_floors()

@@ -23,9 +23,27 @@ def _num(v: Any) -> float | None:
     return f if -_LIMIT <= f <= _LIMIT else None
 
 
+MAX_POINTS = 400
+MAX_CONTEXT = 60
+MAX_WALLS = 2000
+
+
+def _points(raw: Any, limit: int = MAX_POINTS) -> list[list[float]]:
+    """Polygon als Liste [x, z] – ungültige Punkte werden verworfen."""
+    out: list[list[float]] = []
+    if not isinstance(raw, list):
+        return out
+    for p in raw[:limit]:
+        if isinstance(p, (list, tuple)) and len(p) == 2:
+            x, z = _num(p[0]), _num(p[1])
+            if x is not None and z is not None:
+                out.append([round(x, 2), round(z, 2)])
+    return out
+
+
 def sanitize(raw: Any) -> dict:
     """Nur bekannte Felder und Zahlen im erlaubten Bereich übernehmen."""
-    out: dict = {"rooms": {}, "nodes": {}}
+    out: dict = {"rooms": {}, "nodes": {}, "floors": {}, "walls": {}, "building": None, "context": [], "gap": None}
     if not isinstance(raw, dict):
         return out
     rooms = raw.get("rooms")
@@ -50,13 +68,52 @@ def sanitize(raw: Any) -> dict:
             if isinstance(floor, str) and len(floor) <= 128:
                 entry["floor"] = floor
             out["nodes"][key] = entry
+    floors = raw.get("floors")
+    if isinstance(floors, dict):
+        for key, f in list(floors.items())[:200]:
+            if not isinstance(f, dict) or not isinstance(key, str) or len(key) > 128:
+                continue
+            vals = [_num(f.get(k)) for k in ("x", "z", "w", "d")]
+            if None in vals or vals[2] <= 0 or vals[3] <= 0:
+                continue
+            out["floors"][key] = dict(zip(("x", "z", "w", "d"), vals))
+    walls = raw.get("walls")
+    if isinstance(walls, dict):
+        for key, lst in list(walls.items())[:200]:
+            if not isinstance(key, str) or len(key) > 128 or not isinstance(lst, list):
+                continue
+            clean = []
+            for w in lst[:MAX_WALLS]:
+                if isinstance(w, (list, tuple)) and len(w) == 4:
+                    vals = [_num(v) for v in w]
+                    if None not in vals:
+                        clean.append([round(v, 2) for v in vals])
+            if clean:
+                out["walls"][key] = clean
+    b = raw.get("building")
+    if isinstance(b, dict):
+        pts = _points(b.get("points"))
+        if len(pts) >= 3:
+            name = b.get("name")
+            levels = _num(b.get("levels"))
+            out["building"] = {"points": pts, "name": name[:80] if isinstance(name, str) else "",
+                               "levels": levels, "osm_id": str(b.get("osm_id", ""))[:40]}
+    ctx = raw.get("context")
+    if isinstance(ctx, list):
+        for poly in ctx[:MAX_CONTEXT]:
+            pts = _points(poly, 200)
+            if len(pts) >= 3:
+                out["context"].append(pts)
+    gap = _num(raw.get("gap"))
+    if gap is not None and 2 <= gap <= 40:
+        out["gap"] = gap
     return out
 
 
 class LayoutStore:
     def __init__(self, hass: HomeAssistant) -> None:
         self._store: Store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
-        self.data: dict = {"rooms": {}, "nodes": {}}
+        self.data: dict = sanitize({})
 
     async def async_load(self) -> None:
         self.data = sanitize(await self._store.async_load())
