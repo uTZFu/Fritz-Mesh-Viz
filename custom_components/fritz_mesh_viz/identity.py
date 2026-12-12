@@ -1,0 +1,268 @@
+"""Identitätsauflösung: ein physisches Gerät = ein Knoten.
+
+Jede Quelle (Fritz!Box, ZHA, Bluetooth, Matter/Thread, HA-Geräteliste) kennt dasselbe
+Gerät unter anderem Namen und mit anderer Adresse. Statt Knoten schon beim Anlegen
+zu verschmelzen (reihenfolgeabhängig, anfällig), sammelt dieses Modul zu **jedem**
+Knoten alle Merkmale und gruppiert danach:
+
+  Merkmale   dev   HA-Geräte-ID (inkl. aller Geräte, die schon zusammengelegt wurden)
+             mac   MAC / Bluetooth-Adresse (Knoten, HA-Verbindungen, MAC-förmige Identifier)
+             ip    IPv4 (Fritz!Box, mDNS, Config-Eintrag-Host, Konfigurations-URL, HomeKit-IP)
+             host  Hostname (mDNS, Config-Eintrag, DHCP-Name der Fritz!Box)
+             name  Anzeigename (schwach: nur wenn genau zwei Knoten ihn teilen)
+
+  Regeln     • starke Merkmale (dev, mac, ip, host) vereinen, sofern sie nicht von
+               mehr als einer Handvoll Knoten geteilt werden (Hub/Bridge-Schutz)
+             • Bluetooth-Adresse direkt neben der WLAN-MAC (ESP32: BT = WLAN + 2)
+             • Namen nur eindeutig und ohne Herstellerkonflikt
+             • Ein Gerät hat höchstens EINEN Knoten je Quelle (Fritz!Box, BLE, Zigbee,
+               Matter, Thread) – das verhindert, dass zwei echte Geräte zusammenfallen
+"""
+
+from __future__ import annotations
+
+import logging
+from collections import Counter
+from typing import Any
+
+from .graph import (
+    NET_BLE, NET_HOST, NET_LAN, NET_THREAD, NET_WIFI, NET_ZIGBEE,
+    Graph, HaIndex, _add_host, is_ipv4, norm_mac, norm_name,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+FAMILY = {"ble": "ble", "bt": "ble", "zb": "zb", "mt": "mt", "th": "th", "ha": "reg"}
+SINGLE = ("ip", "ble", "zb", "mt", "th", "reg")      # je Familie höchstens ein Knoten pro Gerät
+MAX_SHARE = {"dev": 6, "mac": 4, "ip": 3, "host": 3}
+MAX_REGISTRY_NODES = 200
+
+
+def family(node: dict) -> str:
+    nid = node["id"]
+    return FAMILY.get(nid.split(":")[0], "ip") if ":" in nid else "ip"
+
+
+def keep_score(node: dict) -> int:
+    nets = set(node["networks"])
+    score = 4 * bool(nets & {NET_WIFI, NET_LAN}) + 2 * (node["role"] in ("master", "repeater", "ha", "client"))
+    return score + (family(node) == "ip")
+
+
+def _mfr_ok(a: dict, b: dict) -> bool:
+    x, y = norm_name(a.get("manufacturer")), norm_name(b.get("manufacturer"))
+    return not x or not y or x in y or y in x
+
+
+def _mac12(value: Any) -> str:
+    m = norm_mac(value)
+    return m if len(m) == 12 else ""
+
+
+def node_tokens(graph: Graph, idx: HaIndex, node: dict, aliases: list[str]) -> dict[str, set]:
+    t: dict[str, set] = {"dev": set(), "mac": set(), "ip": set(), "host": set(), "name": set()}
+    det = node["details"]
+    for m in (node.get("mac"), det.get("bt_source")):
+        if _mac12(m):
+            t["mac"].add(_mac12(m))
+    for key in aliases:
+        kind, _, val = key.partition(":")
+        if kind in ("mac", "ble", "bt") and _mac12(val):
+            t["mac"].add(_mac12(val))
+        elif kind == "ip" and is_ipv4(val):
+            t["ip"].add(val)
+    for ip in [node.get("ip"), *str(det.get("thread_addresses") or "").split(",")]:
+        if ip and is_ipv4(str(ip)):
+            t["ip"].add(str(ip).strip())
+    mdns = det.get("mdns_host")
+    if mdns:
+        _add_host(t, mdns)
+    if family(node) == "ip" and node["role"] in ("client", "repeater") and node.get("name"):
+        _add_host(t, node["name"])           # DHCP-Name der Fritz!Box = Hostname des Geräts
+    for dev in node.get("ha_device_ids") or ([node["ha_device_id"]] if node.get("ha_device_id") else []):
+        t["dev"].add(dev)
+        reg = idx.tokens_for_device(dev)
+        t["mac"] |= reg["mac"]
+        t["ip"] |= reg["ip"]
+        t["host"] |= reg["host"]
+    for nm in (node.get("name"), det.get("ha_name"), det.get("ble_name")):
+        k = norm_name(nm)
+        if len(k) >= 5 and k != norm_name(node.get("mac")):
+            t["name"].add(k)
+    return t
+
+
+class _Clusters:
+    def __init__(self, graph: Graph) -> None:
+        self.parent = {n: n for n in graph.nodes}
+        self.fams = {n: Counter([family(node)]) for n, node in graph.nodes.items()}
+        self.router = {n: node["role"] in ("master", "repeater") for n, node in graph.nodes.items()}
+        self.why: dict[str, str] = {}
+        self.blocked = 0
+
+    def find(self, a: str) -> str:
+        while self.parent[a] != a:
+            self.parent[a] = self.parent[self.parent[a]]
+            a = self.parent[a]
+        return a
+
+    def union(self, a: str, b: str, reason: str) -> bool:
+        ra, rb = self.find(a), self.find(b)
+        if ra == rb:
+            return True
+        if any(self.fams[ra][f] and self.fams[rb][f] for f in SINGLE) or (self.router[ra] and self.router[rb]):
+            self.blocked += 1
+            return False
+        self.parent[rb] = ra
+        self.fams[ra].update(self.fams[rb])
+        self.router[ra] = self.router[ra] or self.router[rb]
+        self.why.setdefault(b, reason)
+        self.why.setdefault(a, reason)
+        return True
+
+
+def resolve_identities(graph: Graph, idx: HaIndex) -> dict:
+    """Knoten, die dasselbe physische Gerät sind, vereinen. Gibt Statistik zurück."""
+    alias_by_node: dict[str, list[str]] = {}
+    for key, tgt in graph._alias.items():
+        r = graph.resolve(tgt)
+        if r:
+            alias_by_node.setdefault(r, []).append(key)
+    tokens = {nid: node_tokens(graph, idx, n, alias_by_node.get(nid, [])) for nid, n in graph.nodes.items()}
+    cl = _Clusters(graph)
+    passes: Counter = Counter()
+
+    def bucket(kind: str) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {}
+        for nid, t in tokens.items():
+            for v in t[kind]:
+                out.setdefault(v, []).append(nid)
+        return out
+
+    labels = {"dev": "gleiches Gerät in Home Assistant", "mac": "gleiche MAC-/Bluetooth-Adresse",
+              "ip": "gleiche IP-Adresse", "host": "gleicher Hostname"}
+    for kind in ("dev", "mac", "ip", "host"):
+        for _val, ids in bucket(kind).items():
+            if not 2 <= len(ids) <= MAX_SHARE[kind]:
+                continue
+            ids.sort(key=lambda i: -keep_score(graph.nodes[i]))
+            for i, a in enumerate(ids):
+                for b in ids[i + 1:]:
+                    if cl.find(a) != cl.find(b) and cl.union(a, b, labels[kind]):
+                        passes[kind] += 1
+
+    # Bluetooth-Adresse direkt neben der WLAN-MAC (ESP32: BT = WLAN + 2) – nur eindeutig
+    ble = [n for n in graph.nodes.values() if family(n) == "ble" and _mac12(n.get("mac"))]
+    ipn = [n for n in graph.nodes.values()
+           if family(n) == "ip" and _mac12(n.get("mac")) and n["role"] != "ha"]
+    cand: dict[str, list[str]] = {}
+    for b in ble:
+        bi = int(_mac12(b["mac"]), 16)
+        for w in ipn:
+            wi = int(_mac12(w["mac"]), 16)
+            if wi >> 24 == bi >> 24 and 0 < abs(wi - bi) <= 4:
+                cand.setdefault(b["id"], []).append(w["id"])
+    taken = Counter(w for ws in cand.values() for w in ws)
+    for bid, ws in cand.items():
+        if len(ws) == 1 and taken[ws[0]] == 1 and cl.find(bid) != cl.find(ws[0]):
+            if cl.union(ws[0], bid, "Bluetooth-Adresse direkt neben der WLAN-MAC"):
+                passes["mac_nachbar"] += 1
+
+    # Namen (schwach): genau zwei Knoten teilen den Namen, verschiedene Quellen, Hersteller passen
+    for val, ids in bucket("name").items():
+        if len(ids) == 2 and cl.find(ids[0]) != cl.find(ids[1]):
+            a, b = graph.nodes[ids[0]], graph.nodes[ids[1]]
+            if family(a) != family(b) and _mfr_ok(a, b):
+                if cl.union(ids[0], ids[1], "gleicher Gerätename"):
+                    passes["name"] += 1
+
+    clusters: dict[str, list[str]] = {}
+    for nid in graph.nodes:
+        clusters.setdefault(cl.find(nid), []).append(nid)
+    merged = 0
+    for members in clusters.values():
+        if len(members) < 2:
+            continue
+        members.sort(key=lambda i: -keep_score(graph.nodes[i]))
+        keep = members[0]
+        for drop in members[1:]:
+            if graph.merge_nodes(keep, drop, cl.why.get(drop) or cl.why.get(keep) or ""):
+                merged += 1
+    return {"merged": merged, "blocked": cl.blocked, "passes": dict(passes)}
+
+
+def add_registry_devices(graph: Graph, idx: HaIndex, master_id: str | None, ha_id: str) -> int:
+    """HA-Geräte mit Netzwerkbezug (MAC/IP), die in keiner Quelle vorkamen, als Knoten ergänzen."""
+    known_dev: set[str] = set()
+    known_tok: set[str] = set()
+    for n in graph.nodes.values():
+        known_dev.update(n.get("ha_device_ids") or [])
+        if _mac12(n.get("mac")):
+            known_tok.add("mac:" + _mac12(n["mac"]))
+        if n.get("ip"):
+            known_tok.add("ip:" + n["ip"])
+    for key in graph._alias:
+        known_tok.add(key)
+    added = 0
+    for dev in idx.dev_reg.devices.values():
+        if added >= MAX_REGISTRY_NODES:
+            break
+        if dev.id in known_dev or dev.disabled_by or dev.via_device_id or str(dev.entry_type or "") == "service":
+            continue
+        t = idx.tokens_for_device(dev.id)
+        if not (t["net_mac"] or t["ip"]):
+            continue
+        if any("mac:" + m in known_tok or "ble:" + m in known_tok or "bt:" + m in known_tok for m in t["mac"]) \
+                or any("ip:" + ip in known_tok for ip in t["ip"]):
+            continue
+        desc = idx.describe(dev.id)
+        ip = sorted(t["ip"])[0] if t["ip"] else ""
+        mac = sorted(t["net_mac"])[0] if t["net_mac"] else ""
+        nid = "ha:" + dev.id
+        graph.add(nid, [NET_WIFI], name=desc.get("ha_name") or dev.id, role="client", ip=ip,
+                  mac=":".join(mac[i:i + 2] for i in range(0, 12, 2)).upper() if mac else "",
+                  band="unknown", manufacturer=desc.get("manufacturer"), model=desc.get("model"),
+                  area=desc.get("area"), ha_device_id=dev.id,
+                  details={"ha_name": desc.get("ha_name"),
+                           "hint": "Aus der HA-Geräteliste – in der Fritz!Box nicht gefunden (Verbindungsart unbekannt)"})
+        graph.link(master_id or ha_id, nid, NET_WIFI, band="unknown", assumed=True,
+                   desc="Netzwerkanbindung unbekannt (angenommen)")
+        added += 1
+    return added
+
+
+def connect_orphans(graph: Graph, ha_id: str, master_id: str | None) -> int:
+    """Jedes Gerät braucht eine Linie. Fehlt die echte Verbindung, wird eine angenommene gezeichnet
+    (gestrichelt/blass): Bluetooth → lokaler Adapter, Zigbee → Koordinator, sonst Router bzw. HA."""
+    def first(pred) -> str | None:
+        return next((n["id"] for n in graph.nodes.values() if pred(n)), None)
+
+    ble_hub = first(lambda n: "ble_master" in (n["role"], *n["sub_roles"])) or ha_id
+    zb_hub = first(lambda n: n["role"] == "zb_coordinator" or "zb_coordinator" in n["sub_roles"]) or ha_id
+    br_hub = first(lambda n: n["role"] == "thread_br" or "thread_br" in n["sub_roles"])
+    linked: dict[str, set] = {}
+    for l in graph.links:
+        for end in (l["source"], l["target"]):
+            linked.setdefault(end, set()).add(l["net"])
+    added = 0
+    for n in list(graph.nodes.values()):
+        nid, nets, have = n["id"], set(n["networks"]), linked.get(n["id"], set())
+        if nid in (ha_id, master_id) or n["role"] in ("master", "ha"):
+            continue
+        todo: list[tuple[str, str, str]] = []
+        if NET_BLE in nets and NET_BLE not in have and "ble_proxy" not in n["sub_roles"] and n["role"] != "ble_proxy":
+            todo.append((ble_hub, NET_BLE, "Bluetooth – Scanner unbekannt (angenommen)"))
+        if NET_ZIGBEE in nets and NET_ZIGBEE not in have and n["role"] != "zb_coordinator":
+            todo.append((zb_hub, NET_ZIGBEE, "Zigbee – Nachbar unbekannt (angenommen)"))
+        if not have and not todo:
+            if NET_THREAD in nets and br_hub and br_hub != nid:
+                todo.append((br_hub, NET_THREAD, "Thread – Border-Router (angenommen)"))
+            elif nets & {NET_WIFI, NET_LAN}:
+                todo.append((master_id or ha_id, NET_WIFI if NET_WIFI in nets else NET_LAN, "Router (angenommen)"))
+            else:
+                todo.append((ha_id, NET_HOST, "Verbindung unbekannt (angenommen)"))
+        for src, net, desc in todo:
+            extra = {"band": "unknown"} if net in (NET_WIFI, NET_LAN) else {}
+            graph.link(src, nid, net, assumed=True, desc=desc, **extra)
+            added += 1
+    return added
