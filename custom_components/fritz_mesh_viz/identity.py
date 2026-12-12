@@ -151,21 +151,32 @@ def resolve_identities(graph: Graph, idx: HaIndex) -> dict:
                     if cl.find(a) != cl.find(b) and cl.union(a, b, labels[kind]):
                         passes[kind] += 1
 
-    # Bluetooth-Adresse direkt neben der WLAN-MAC (ESP32: BT = WLAN + 2) – nur eindeutig
-    ble = [n for n in graph.nodes.values() if family(n) == "ble" and _mac12(n.get("mac"))]
-    ipn = [n for n in graph.nodes.values()
-           if family(n) == "ip" and _mac12(n.get("mac")) and n["role"] != "ha"]
-    cand: dict[str, list[str]] = {}
-    for b in ble:
-        bi = int(_mac12(b["mac"]), 16)
-        for w in ipn:
-            wi = int(_mac12(w["mac"]), 16)
-            if wi >> 24 == bi >> 24 and 0 < abs(wi - bi) <= 4:
-                cand.setdefault(b["id"], []).append(w["id"])
-    taken = Counter(w for ws in cand.values() for w in ws)
-    for bid, ws in cand.items():
-        if len(ws) == 1 and taken[ws[0]] == 1 and cl.find(bid) != cl.find(ws[0]):
-            if cl.union(ws[0], bid, "Bluetooth-Adresse direkt neben der WLAN-MAC"):
+    # Bluetooth-Adresse neben der WLAN-MAC (ESP32/Shelly: BT = WLAN + 2). Es zählen ALLE bekannten
+    # Adressen eines Knotens (auch BLE-Proxys ohne eigenes mac-Feld und Adressen aus der HA-Registry).
+    # Ist das BLE-Gerät in HA über das WLAN-Gerät angebunden (via_device), reicht derselbe Hersteller-Präfix.
+    def macs(nid: str) -> set[int]:
+        return {int(m, 16) for m in tokens[nid]["mac"] if len(m) == 12}
+
+    ble_ids = [n["id"] for n in graph.nodes.values() if family(n) == "ble"]
+    ip_ids = [n["id"] for n in graph.nodes.values() if family(n) == "ip" and n["role"] != "ha"]
+    via_of = getattr(idx, "via_device", lambda _d: None)
+    cand: dict[str, list[tuple[str, str]]] = {}
+    for bid in ble_ids:
+        bm = macs(bid)
+        parents = {via_of(d) for d in graph.nodes[bid].get("ha_device_ids", [])} - {None}
+        for wid in ip_ids:
+            wm = macs(wid)
+            near = any(x >> 24 == y >> 24 and 0 < abs(x - y) <= 4 for x in bm for y in wm)
+            same_oui = any(x >> 24 == y >> 24 for x in bm for y in wm)
+            via = bool(parents & set(graph.nodes[wid].get("ha_device_ids", [])))
+            if near:
+                cand.setdefault(bid, []).append((wid, "Bluetooth-Adresse direkt neben der WLAN-MAC"))
+            elif via and same_oui:
+                cand.setdefault(bid, []).append((wid, "Bluetooth-Gerät hängt in Home Assistant am WLAN-Gerät (via)"))
+    taken = Counter(w for cs in cand.values() for w, _ in cs)
+    for bid, cs in cand.items():
+        if len(cs) == 1 and taken[cs[0][0]] == 1 and cl.find(bid) != cl.find(cs[0][0]):
+            if cl.union(cs[0][0], bid, cs[0][1]):
                 passes["mac_nachbar"] += 1
 
     # Namen (schwach): genau zwei Knoten teilen den Namen, verschiedene Quellen, Hersteller passen
