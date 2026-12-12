@@ -221,6 +221,26 @@ def is_apple_device(dev: Any) -> bool:
     return any(i[0] in APPLE_DOMAINS for i in dev.identifiers)
 
 
+def is_homekit_device(dev: Any) -> bool:
+    return any(str(i[0]).startswith("homekit_controller") for i in dev.identifiers)
+
+
+def homekit_connection(idx: Any, dev: Any) -> str:
+    """Wie ein HomeKit-Gerät angebunden ist (aus dem Pairing-Eintrag): 'BLE', 'CoAP' (= Thread) oder 'IP'."""
+    hass = getattr(idx, "hass", None)
+    if hass is None:
+        return ""
+    for eid in dev.config_entries:
+        entry = hass.config_entries.async_get_entry(eid)
+        if entry is not None and entry.domain == "homekit_controller":
+            return str((entry.data or {}).get("Connection") or "")
+    return ""
+
+
+_HANDLED_DOMAINS = {"zha", "bluetooth", "matter", "thread", "mobile_app", "homeassistant", "hassio",
+                    "otbr", "esphome_bluetooth_proxy", "sun", "backup", "cloud"}
+
+
 def link_border_routers(graph: Graph) -> int:
     """Border-Router desselben Thread-Netzes bilden zusammen das Netz (HomePods, Apple TV, Nest Hub …):
     gestrichelte Thread-Linien zwischen ihnen. Echte Nachbardaten bleiben unberührt."""
@@ -260,14 +280,35 @@ def add_registry_devices(graph: Graph, idx: HaIndex, master_id: str | None, ha_i
         if r:
             by_tok.setdefault(key, set()).add(r)
     added = attached = 0
+    skipped: list[dict] = []
+    hass = getattr(idx, "hass", None)
+
+    def skip(dev: Any, reason: str) -> None:
+        if len(skipped) >= 150 or not (dev.manufacturer or dev.model):
+            return
+        doms = {i[0] for i in dev.identifiers}
+        if doms and doms <= _HANDLED_DOMAINS:
+            return
+        skipped.append({"name": dev.name_by_user or dev.name or dev.id,
+                        "integration": ", ".join(sorted(str(d).split(":")[0] for d in doms)),
+                        "manufacturer": dev.manufacturer or "", "model": dev.model or "", "reason": reason})
+
     for dev in idx.dev_reg.devices.values():
-        if dev.id in known_dev or dev.disabled_by or str(dev.entry_type or "") == "service":
+        if dev.id in known_dev:
+            continue
+        if dev.disabled_by:
+            skip(dev, "Gerät in HA deaktiviert")
+            continue
+        if str(dev.entry_type or "") == "service":
             continue
         apple = is_apple_device(dev)
-        if dev.via_device_id and not apple:
+        hk = is_homekit_device(dev)
+        if dev.via_device_id and not (apple or hk):
+            skip(dev, "hängt an einem anderen Gerät (via) und liefert keine eigenen Netzwerkangaben")
             continue
         t = idx.tokens_for_device(dev.id)
-        if not (t["net_mac"] or t["ip"]) and not apple:
+        if not (t["net_mac"] or t["ip"]) and not (apple or hk):
+            skip(dev, "keine MAC/IP bekannt – Verbindungsart nicht ableitbar")
             continue
         hits: set[str] = set()
         for m in t["mac"]:
@@ -283,24 +324,40 @@ def add_registry_devices(graph: Graph, idx: HaIndex, master_id: str | None, ha_i
                 graph._by_ha.setdefault(dev.id, node["id"])
                 attached += 1
             continue
-        if len(hits) > 1 or added >= MAX_REGISTRY_NODES:
+        if len(hits) > 1:
+            skip(dev, "passt zu mehreren Netzwerkgeräten (mehrdeutig)")
+            continue
+        if added >= MAX_REGISTRY_NODES:
+            skip(dev, "Anzeigelimit erreicht")
             continue
         desc = idx.describe(dev.id)
+        conn = homekit_connection(idx, dev) if hk else ""
         ip = sorted(t["ip"])[0] if t["ip"] else ""
         mac = sorted(t["net_mac"])[0] if t["net_mac"] else ""
         nid = "ha:" + dev.id
         hint = ("Apple-Gerät aus der HA-Geräteliste (HomeKit/AirPlay) – WLAN/LAN angenommen, genaues Band unbekannt"
                 if apple else "Aus der HA-Geräteliste – in der Fritz!Box nicht gefunden (Verbindungsart unbekannt)")
-        graph.add(nid, [NET_WIFI], name=desc.get("ha_name") or dev.id, role="client", ip=ip,
+        nets, role = [NET_WIFI], "client"
+        if conn == "BLE":
+            nets, role = [NET_BLE], "ble"
+            hint = "HomeKit-Gerät per Bluetooth (Pairing-Eintrag: Connection=BLE)"
+        elif conn == "CoAP":
+            nets, role = [NET_THREAD], "thread_end"
+            hint = ("HomeKit-Gerät per Thread (Pairing-Eintrag: Connection=CoAP) – läuft über einen Border-Router "
+                    "(HomePod, Apple TV …); welcher, ist von HA aus nicht erkennbar")
+        graph.add(nid, nets, name=desc.get("ha_name") or dev.id, role=role, ip=ip,
                   mac=":".join(mac[i:i + 2] for i in range(0, 12, 2)).upper() if mac else "",
-                  band="unknown", manufacturer=desc.get("manufacturer"), model=desc.get("model"),
+                  band="unknown" if NET_WIFI in nets else "", manufacturer=desc.get("manufacturer"), model=desc.get("model"),
                   area=desc.get("area"), ha_device_id=dev.id,
-                  details={"ha_name": desc.get("ha_name"),
-                           "hint": hint})
-        graph.link(master_id or ha_id, nid, NET_WIFI, band="unknown", assumed=True,
-                   desc="Netzwerkanbindung unbekannt (angenommen)")
+                  details={"ha_name": desc.get("ha_name"), "hint": hint, "homekit_connection": conn or None})
+        parent = graph.node_for_ha(dev.via_device_id) if dev.via_device_id else None
+        if parent:
+            graph.link(parent, nid, NET_HOST, assumed=True, desc="über Bridge/Hub (via_device)")
+        elif NET_WIFI in nets:
+            graph.link(master_id or ha_id, nid, NET_WIFI, band="unknown", assumed=True,
+                       desc="Netzwerkanbindung unbekannt (angenommen)")
         added += 1
-    return {"added": added, "attached": attached}
+    return {"added": added, "attached": attached, "skipped": skipped}
 
 
 def connect_orphans(graph: Graph, ha_id: str, master_id: str | None) -> int:
@@ -311,7 +368,10 @@ def connect_orphans(graph: Graph, ha_id: str, master_id: str | None) -> int:
 
     ble_hub = first(lambda n: "ble_master" in (n["role"], *n["sub_roles"])) or ha_id
     zb_hub = first(lambda n: n["role"] == "zb_coordinator" or "zb_coordinator" in n["sub_roles"]) or ha_id
-    br_hub = first(lambda n: n["role"] == "thread_br" or "thread_br" in n["sub_roles"])
+    is_br = lambda n: n["role"] == "thread_br" or "thread_br" in n["sub_roles"]  # noqa: E731
+    br_hub = (first(lambda n: is_br(n) and "apple" in str(n.get("manufacturer") or "").lower()
+                    or is_br(n) and any(w in str(n.get("model") or "").lower() for w in ("homepod", "apple tv")))
+              or first(is_br))
     linked: dict[str, set] = {}
     for l in graph.links:
         for end in (l["source"], l["target"]):

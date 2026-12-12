@@ -215,6 +215,23 @@ def _link_band(link: dict, itf_a: dict | None, itf_b: dict | None) -> str:
     return "LAN" if typ == "LAN" else "unknown"
 
 
+def _link_rssi(lk: dict) -> float | None:
+    """Feldstärke einer WLAN-Verbindung aus dem Mesh-JSON, falls die Fritz!OS-Version sie liefert.
+
+    Möglich sind RCPI-Werte (0..220, dBm = rcpi/2 − 110; 255 = unbekannt) oder direkte dBm-Werte.
+    Alles außerhalb des plausiblen Bereichs −110…−10 dBm wird verworfen.
+    """
+    best = None
+    for key in ("rx_rcpi", "tx_rcpi", "rcpi", "rssi", "signal_strength"):
+        v = lk.get(key)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            continue
+        dbm = v if v < 0 else (v / 2 - 110 if 0 < v <= 220 else None)
+        if dbm is not None and -110 <= dbm <= -10 and (best is None or dbm > best):
+            best = float(dbm)
+    return best
+
+
 def parse_mesh(mesh: dict, hosts: list[dict] | None = None) -> dict:
     """Mesh-JSON (nodes → node_interfaces → node_links) in {nodes, links} umsetzen."""
     raw_nodes = [n for n in (mesh.get("nodes") or []) if isinstance(n, dict) and n.get("uid")]
@@ -286,7 +303,8 @@ def parse_mesh(mesh: dict, hosts: list[dict] | None = None) -> dict:
             rx, tx = _mbit(lk.get("max_data_rate_rx")), _mbit(lk.get("max_data_rate_tx"))
         desc = "LAN" if band == "LAN" else ({"2.4": "2,4 GHz", "5": "5 GHz", "6": "6 GHz"}.get(band, "WLAN"))
         links_out.append({"source": src, "target": dst, "band": band, "desc": desc,
-                          "cur_data_rate_rx": rx, "cur_data_rate_tx": tx})
+                          "cur_data_rate_rx": rx, "cur_data_rate_tx": tx,
+                          "rssi": None if band == "LAN" else _link_rssi(lk)})
         child_bands.setdefault(dst, []).append(
             {"band": band, "desc": desc, "speed_rx": rx, "speed_tx": tx})
         connected.update((a, b))
