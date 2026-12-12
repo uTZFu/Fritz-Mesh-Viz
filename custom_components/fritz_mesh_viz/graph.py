@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import floor_registry as fr
 
 _LOGGER = logging.getLogger(__name__)
@@ -30,6 +31,7 @@ NET_LAN = "lan"
 NET_ZIGBEE = "zigbee"
 NET_BLE = "ble"
 NET_THREAD = "thread"
+NET_MOBILE = "mobile"  # Mobilfunk (HA-Companion-App meldet sich remote per 4G/5G/LTE)
 NET_HOST = "host"  # interne Verbindung (USB-Stick, lokaler BT-Adapter, Matter-Server)
 
 MAX_UNKNOWN_BLE = 150
@@ -798,8 +800,8 @@ def add_thread_routers(graph: Graph, idx: HaIndex, ha_id: str, routers: list,
         else:
             graph.add(key, [NET_THREAD], name=name, role="thread_br", manufacturer=vendor, model=model,
                       ip=v4[0] if v4 else "", details=details)
-            if v4 and master_id:
-                # Hat eine IPv4, taucht aber in der Fritz!Box nicht auf: vermutlich per WLAN am Router
+            if master_id:
+                # Ein Border-Router hängt immer per WLAN/LAN am Heimnetz, auch wenn die Fritz!Box ihn nicht listet
                 graph.link(master_id, key, NET_WIFI, band="unknown", assumed=True,
                            desc="Netzwerkanbindung des Border-Routers (angenommen)")
             else:
@@ -808,6 +810,67 @@ def add_thread_routers(graph: Graph, idx: HaIndex, ha_id: str, routers: list,
     if not routers:
         return "keine Border-Router gefunden"
     return f"{len(routers)} Border-Router ({merged} mit vorhandenem Gerät verknüpft, {created} ohne Zuordnung)"
+
+
+_MOB_KEYS = ("connection_type", "network_type", "wifi_connection", "ssid", "mobile_data",
+             "cellular_technology", "sim_1", "sim_2", "cellular_provider")
+_NO_VALUE = {"", "unknown", "unavailable", "none", "<not connected>", "not connected", "not_connected", "off"}
+
+
+def mobile_mode(vals: dict[str, str]) -> tuple[str | None, str]:
+    """Aus den Companion-App-Sensoren: ('mobile'|'wifi'|None, Technik wie '5G'/'LTE')."""
+    low = {k: str(v).strip().lower() for k, v in vals.items()}
+    ct = low.get("connection_type", "") or low.get("network_type", "")
+    wifi = bool(re.search(r"wi-?fi", ct)) or any(low.get(k, "") not in _NO_VALUE for k in ("ssid", "wifi_connection"))
+    cell_txt = " ".join(low.get(k, "") for k in ("connection_type", "network_type", "cellular_technology"))
+    cell = bool(re.search(r"cell|mobile|lte|gsm|umts|\bnr\b|[2345]g|edge|hspa", cell_txt)) or low.get("mobile_data") == "on"
+    tech = ""
+    m = re.search(r"(5g|4g|3g|2g|lte|nr|umts|hspa|edge|gsm)", " ".join(low.get(k, "") for k in ("cellular_technology", "network_type", "connection_type")))
+    if m:
+        tech = {"nr": "5G"}.get(m.group(1), m.group(1).upper())
+    if wifi:
+        return "wifi", ""
+    if cell:
+        return "mobile", tech or "Mobilfunk"
+    return None, ""
+
+
+def add_mobile(hass: HomeAssistant, graph: Graph, idx: HaIndex, ha_id: str) -> str:
+    """Geräte mit der HA-Companion-App (mobile_app): meldet sich ein Handy per Mobilfunk (also remote,
+    nicht im Heimnetz), wird es mit einer Linie 'Mobilfunk' zu Home Assistant dargestellt."""
+    ent_reg = er.async_get(hass)
+    devs = [d for d in idx.dev_reg.devices.values()
+            if not d.disabled_by and any(i[0] == "mobile_app" for i in d.identifiers)]
+    n_mobile = 0
+    for dev in devs:
+        vals: dict[str, str] = {}
+        avail = False
+        for ent in er.async_entries_for_device(ent_reg, dev.id):
+            st = hass.states.get(ent.entity_id)
+            if st is None:
+                continue
+            if st.state != "unavailable":
+                avail = True
+            eid = ent.entity_id.lower()
+            for k in _MOB_KEYS:
+                if k not in vals and re.search(rf"_{k}(_\d+)?$", eid):
+                    vals[k] = st.state
+        mode, tech = mobile_mode(vals)
+        if mode != "mobile":
+            continue
+        desc = idx.describe(dev.id)
+        node_id = graph.node_for_ha(dev.id) or ("ha:" + dev.id)
+        graph.add(node_id, [NET_MOBILE], name=desc.get("ha_name") or dev.id, role="client",
+                  manufacturer=desc.get("manufacturer"), model=desc.get("model"), area=desc.get("area"),
+                  ha_device_id=dev.id, active=avail,
+                  details={"mobile_tech": tech, "provider": vals.get("cellular_provider") or None,
+                           "hint": "Remote über Mobilfunk verbunden (laut HA-Companion-App) – nicht im Heimnetz"})
+        graph.link(ha_id, node_id, NET_MOBILE, assumed=False, tech=tech,
+                   desc=f"Mobilfunk {tech} – Zugriff von außen (HA-App)")
+        n_mobile += 1
+    if not devs:
+        return "keine Companion-App-Geräte"
+    return f"{len(devs)} Companion-App-Geräte, {n_mobile} per Mobilfunk"
 
 
 def add_matter(hass: HomeAssistant, graph: Graph, idx: HaIndex, ha_id: str) -> str:
@@ -1045,14 +1108,14 @@ async def build_graph(hass: HomeAssistant, fritz: dict | None, fritz_status: str
     except Exception as exc:  # noqa: BLE001
         _LOGGER.warning("Thread-Border-Router nicht lesbar: %s", exc, exc_info=True)
         sources["thread"] = f"Fehler: {exc}"
-    for name, func in (("zha", add_zha), ("bluetooth", add_bluetooth), ("matter", add_matter)):
+    for name, func in (("zha", add_zha), ("bluetooth", add_bluetooth), ("matter", add_matter), ("mobil", add_mobile)):
         try:
             sources[name] = func(hass, graph, idx, ha_id)
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("Quelle %s konnte nicht gelesen werden: %s", name, exc, exc_info=True)
             sources[name] = f"Fehler: {exc}"
 
-    from .identity import add_registry_devices, connect_orphans, resolve_identities
+    from .identity import add_registry_devices, connect_orphans, link_border_routers, resolve_identities
     identity: dict[str, Any] = {}
     try:
         identity = resolve_identities(graph, idx)
@@ -1066,6 +1129,7 @@ async def build_graph(hass: HomeAssistant, fritz: dict | None, fritz_status: str
             identity["blocked"] += second["blocked"]
             for k, v in second["passes"].items():
                 identity["passes"][k] = identity["passes"].get(k, 0) + v
+        link_border_routers(graph)
         identity["verbunden"] = connect_orphans(graph, ha_id, master_id)
     except Exception as exc:  # noqa: BLE001
         _LOGGER.warning("Geräte-Zusammenführung fehlgeschlagen: %s", exc, exc_info=True)
