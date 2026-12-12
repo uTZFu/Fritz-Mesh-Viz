@@ -1,7 +1,7 @@
 """Konstanten für Home Mesh."""
 
 DOMAIN = "fritz_mesh_viz"
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 
 CONF_FRITZ_HOST     = "fritz_host"
 CONF_FRITZ_USER     = "fritz_user"
