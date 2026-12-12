@@ -259,3 +259,10 @@ MIT © 2025
 - **Ein Filterchip „Matter / Thread"** statt zwei.
 - **Karte folgt Home Assistant.** Geräte erscheinen in ihrem HA-Bereich/ihrer Etage. Eine von Hand gesetzte Position bleibt nur erhalten, solange sich die HA-Zuordnung nicht geändert hat; wer ein Gerät bewusst auf eine andere Etage legt, wird „gepinnt". *Zuordnung aus HA* im Bearbeiten-Modus setzt alle nicht gepinnten Geräte zurück.
 - **Echte Karte.** *Karte: aus → Straße (OpenStreetMap) → Satellit (Esri)* legt Kacheln um den in HA eingestellten Standort unter den Grundriss; mit dem OSM-Umriss passt der Maßstab in Metern. Die Kacheln lädt dein Browser direkt vom Kartendienst (vorher Bestätigung, Quellenangabe unten rechts).
+
+## Neu in v1.5 – v1.7
+
+- **Mehrband-Geräte** (WLAN + BLE + Matter + Thread + Zigbee + HomeKit): Zusammenführung zusätzlich über Seriennummer, 64-Bit-Adressen (Thread-Extended-Address, Zigbee-IEEE) und benachbarte Bluetooth-MACs (z. B. Shelly …D0 / …D2). HomeKit-/HA-Geräte werden an einen eindeutig passenden Netzwerkknoten angehängt statt doppelt angelegt.
+- **Karte drehen**: Im Bearbeiten-Modus dreht der Regler „Drehung" Hintergrundkarte und Umgebung gegen den Grundriss (um den Standortpunkt, wird gespeichert). Ein Kompass zeigt Norden.
+- **Straßenkarte lädt wieder**: Kacheln werden mit `referrerPolicy="origin"` geladen (HA unterdrückt sonst den Referer, den OpenStreetMap verlangt). Schlägt ein Anbieter komplett fehl, wird automatisch auf CARTO Voyager und danach Esri Street gewechselt; die Quellenangabe passt sich an.
+- **3D-Gebäude**: Umgebung aus OSM als Quader mit echter Höhe (`height`, `building:levels`, sonst geschätzt 7 m), eigenes Haus als durchscheinende Hülle, Etagen mit realer Geschosshöhe.

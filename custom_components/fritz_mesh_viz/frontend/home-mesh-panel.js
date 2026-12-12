@@ -555,6 +555,7 @@ class HomeMeshPanel extends HTMLElement {
       onClick: d => self._click(d),
       onSelect: d => self._selectNode(d),
       onNotice: t => self._status2(t),
+      onView: az => { var c = self.querySelector("#cmpa"); if (c) c.style.transform = "rotate(" + az + "deg)"; },
       onGeo: t => { self._attrGeo = t; self._attrRefresh(); },
       onChange: layout => { self._saveLayout(layout); if (self.querySelector("#dl").style.display === "flex") self._renderDevList(); }
     };
@@ -572,7 +573,7 @@ class HomeMeshPanel extends HTMLElement {
     if (this._layout && this._layout.geo && this._layout.geo.style !== "off") this._geoOk = true;   // einmal bestätigt
     this._map.setData({ nodes: vis.nodes, links: vis.links, floors: this._data.floors || [], areas: this._data.areas || [] },
       this._layout, !fresh);
-    this._geoButton();
+    this._geoButton(); this._h3dButton();
     var sel = this.querySelector("#mf");
     var cur = this._floorSel;
     var opts = '<option value="all">Alle Etagen</option>' + this._map.floorList().map(f =>
@@ -619,6 +620,15 @@ class HomeMeshPanel extends HTMLElement {
     el.style.display = parts.length ? "block" : "none";
   }
 
+  _h3dButton() {
+    var b = this.querySelector("#mh3d"); if (!b || !this._map) return;
+    var on = !!this._map.layout.h3d;
+    b.classList.toggle("on", on);
+    var g = this.querySelector("#mgap"); if (g) g.disabled = on;
+    var r = this.querySelector("#mrot"); if (r) { r.value = this._map.getRot(); var rv = this.querySelector("#mrotv"); if (rv) rv.textContent = r.value + "°"; }
+    var c = this.querySelector("#cmp"); if (c) c.style.display = "block";
+  }
+
   _geoButton() {
     var b = this.querySelector("#mgeo"); if (!b || !this._map) return;
     var st = this._map.geoStyle();
@@ -634,7 +644,7 @@ class HomeMeshPanel extends HTMLElement {
       this._geoOk = true;
     }
     if (!this._map.setGeoStyle(next)) { this._status2("In Home Assistant ist kein Standort konfiguriert."); return; }
-    this._geoButton();
+    this._geoButton(); this._h3dButton();
   }
 
   _osmInfo() {
@@ -661,7 +671,7 @@ class HomeMeshPanel extends HTMLElement {
         .then(j => {
           var res = window.FmvMap.parseOsm(j, lat, lon);
           if (!res.building) { this._status2("Kein Gebäude am HA-Standort gefunden (" + res.found + " Gebäude in der Nähe). Standort in HA prüfen."); return; }
-          this._map.setBuilding(res.building, res.context, res.geo);
+          this._map.setBuilding(res.building, res.context, res.geo, res.context_h);
           this._osmInfo();
         })
         .catch(() => { clearTimeout(t); return tryNext(i + 1); });
@@ -946,6 +956,14 @@ class HomeMeshPanel extends HTMLElement {
     if (dls) dls.addEventListener("input", () => this._renderDevList());
     on("#mosm", () => this._loadOsm());
     on("#mgeo", () => this._geoCycle());
+    on("#mh3d", () => { if (this._map) { this._map.setH3d(!this._map.layout.h3d); this._h3dButton(); } });
+    var rot = q("#mrot");
+    if (rot) {
+      var rv = () => { q("#mrotv").textContent = rot.value + "°"; };
+      rot.addEventListener("input", () => { if (this._map) this._map.setRot(parseFloat(rot.value), false); rv(); });
+      rot.addEventListener("change", () => { if (this._map) this._map.setRot(parseFloat(rot.value), true); rv(); });
+      on("#mrot0", () => { rot.value = 0; if (this._map) this._map.setRot(0, true); rv(); });
+    }
     on("#mhasync", () => { if (this._map) { var n = this._map.syncFromHa(); this._status2(n + " Geräte folgen wieder ihrem Home-Assistant-Bereich"); this._renderDevList(); } });
     on("#mosmx", () => { if (this._map && window.confirm("OSM-Umriss und Umgebung entfernen?")) { this._map.clearBuilding(); this._osmInfo(); } });
     on("#mrst", () => { if (window.confirm("Räume, Etagen, Wände und Geräte-Positionen zurücksetzen? (OSM-Umriss bleibt)") && this._map) this._map.resetLayout(); });
@@ -1004,6 +1022,8 @@ class HomeMeshPanel extends HTMLElement {
 .di .dn{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .di .dp{font-size:10px;color:var(--secondary-text-color)}
 .dh{padding:4px 8px;font-size:10px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--secondary-text-color)}
+#cmp{position:absolute;left:8px;bottom:8px;z-index:25;pointer-events:none;display:none}
+#cmpa{display:flex;flex-direction:column;align-items:center;font-size:10px;line-height:1;color:var(--secondary-text-color);transition:transform .08s}
 #attr{position:absolute;right:6px;bottom:4px;z-index:25;font-size:10px;color:var(--secondary-text-color);display:none;pointer-events:none;background:rgba(255,255,255,.6);padding:0 4px;border-radius:3px}
 .seg{display:flex;gap:2px}
 .seg .tbb.on{background:rgba(255,255,255,.4);font-weight:600}
@@ -1035,6 +1055,7 @@ class HomeMeshPanel extends HTMLElement {
   <div class="fb" id="mb" style="display:none">
     <label style="font-size:12px">Etage <select id="mf"><option value="all">Alle Etagen</option></select></label>
     <button class="chip on" id="mv" style="opacity:1">Draufsicht</button>
+    <button class="chip" id="mh3d" title="Geb&auml;ude in echter H&ouml;he: Umgebung aus OSM als Quader (H&ouml;he aus OSM-Tags, sonst gesch&auml;tzt 7&nbsp;m), eigenes Haus als durchscheinende H&uuml;lle, Etagen mit realer Geschossh&ouml;he">3D-Geb&auml;ude</button>
     <button class="chip" id="mgeo" title="Echte Karte unter dem Grundriss: aus → Stra&szlig;enkarte (OpenStreetMap) → Satellit (Esri)">Karte: aus</button>
     <button class="chip" id="me" title="R&auml;ume, Etagen und Ger&auml;te per Drag &amp; Drop verschieben und skalieren">Bearbeiten</button>
     <span id="mtools" style="display:none;align-items:center;gap:6px;flex-wrap:wrap">
@@ -1042,6 +1063,8 @@ class HomeMeshPanel extends HTMLElement {
       <button class="chip on" id="t-move" style="opacity:1" title="Ger&auml;te, R&auml;ume (gelber Griff) und Etagen (blauer Griff, Fl&auml;che ziehen) verschieben/skalieren">Verschieben</button>
       <button class="chip" id="t-wall" title="Klick = Wandpunkt, Doppelklick/Esc = beenden (Etage w&auml;hlen)">Wand zeichnen</button>
       <button class="chip" id="t-erase" title="Wand anklicken zum L&ouml;schen">Wand l&ouml;schen</button>
+      <label style="font-size:12px" title="Hintergrundkarte und Umgebung gegen den Grundriss drehen (Ausrichtung/Norden korrigieren). Gedreht wird um den Standortpunkt.">Drehung <input type="range" id="mrot" min="-180" max="180" step="1" value="0" style="vertical-align:middle;width:110px"> <span id="mrotv" style="display:inline-block;min-width:34px">0&deg;</span></label>
+      <button class="chip" id="mrot0" title="Drehung zur&uuml;cksetzen">0&deg;</button>
       <label style="font-size:12px" title="Abstand zwischen den Etagen in der 3D-Ansicht">Abstand <input type="range" id="mgap" min="4" max="24" step="1" value="10" style="vertical-align:middle;width:80px"></label>
       <button class="chip" id="mdl">Ger&auml;teliste</button>
       <button class="chip" id="mosm" title="Geb&auml;udeumriss aus OpenStreetMap (nach Best&auml;tigung)">OSM-Umriss laden</button>
@@ -1054,6 +1077,7 @@ class HomeMeshPanel extends HTMLElement {
   <div id="gw">
     <div id="mw" style="display:none;position:absolute;inset:0"></div>
     <div id="dl"><input id="dls" type="search" placeholder="Ger&auml;t suchen…"><div id="dll"></div></div>
+    <div id="cmp" title="Himmelsrichtung (N = Norden der Hintergrundkarte)"><div id="cmpa"><svg viewBox="0 0 24 24" width="26" height="26"><path d="M12 2 L17 14 L12 11.5 L7 14 Z" fill="#e53935"/><path d="M12 22 L17 14 L12 11.5 L7 14 Z" fill="#9e9e9e"/></svg><b>N</b></div></div>
     <div id="attr"></div>
     <div id="sel"></div>
     <div id="lo">Lade Netzwerkdaten…</div>
