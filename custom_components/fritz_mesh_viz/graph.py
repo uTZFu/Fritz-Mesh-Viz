@@ -292,7 +292,8 @@ class HaIndex:
                     t["mac"].add(m)
                     if ctype == dr.CONNECTION_NETWORK_MAC:
                         t["net_mac"].add(m)
-            for _dom, ident in dev.identifiers:
+            for ident_t in dev.identifiers:          # meist (Domain, ID), HA erlaubt auch längere Tupel
+                ident = ident_t[1] if len(ident_t) > 1 else ""
                 if isinstance(ident, str) and _MAC_RE.match(ident.strip()):
                     t["mac"].add(norm_mac(ident))
             hosts = list(entry_hosts.get(dev.id, []))
