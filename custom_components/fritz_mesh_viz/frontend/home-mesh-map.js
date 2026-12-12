@@ -66,6 +66,10 @@
 
     this.world = new T.Group();
     this.scene.add(this.world);
+    // Hintergrund (Kacheln + Umgebungsgebäude) hängt an einem Drehpunkt, damit er gegen den Grundriss gedreht werden kann
+    this._pivot = new T.Group(); this._bd = new T.Group(); this._pivot.add(this._bd); this.scene.add(this._pivot);
+    this.scene.add(new T.AmbientLight(0xffffff, 0.85));
+    var sun = new T.DirectionalLight(0xffffff, 0.55); sun.position.set(-40, 80, 60); this.scene.add(sun);
     this.ray = new T.Raycaster();
     this.ndc = new T.Vector2();
 
@@ -108,6 +112,11 @@
     (function loop() {
       if (!self._running) return;
       self.controls.update();
+      if (self.cb.onView) {
+        var dx = self.camera.position.x - self.controls.target.x, dz = self.camera.position.z - self.controls.target.z;
+        var az = Math.round(Math.atan2(dx, dz) * 180 / Math.PI);
+        if (az !== self._az) { self._az = az; self.cb.onView(az); }
+      }
       self.renderer.render(self.scene, self.camera);
       self.labels.render(self.scene, self.camera);
       self._raf = requestAnimationFrame(loop);
@@ -138,6 +147,7 @@
     if (!this.layout.floors) this.layout.floors = {};
     if (!this.layout.walls) this.layout.walls = {};
     if (!this.layout.context) this.layout.context = [];
+    if (!this.layout.context_h) this.layout.context_h = [];
     this._compute();
     this._build();
     if (this.geoStyle() !== "off" && !this._geoGroup) this._buildGeo();
@@ -195,8 +205,6 @@
       var la = a === "" ? -1e9 : floorMeta[a].level, lb = b === "" ? -1e9 : floorMeta[b].level;
       return la - lb;
     });
-    this.gap = lay.gap && lay.gap >= 2 ? lay.gap : GAP;
-    var gap = this.gap;
     this.bld = lay.building && lay.building.points && lay.building.points.length >= 3 ? lay.building : null;
     var fb = null;
     if (this.bld) {
@@ -207,6 +215,8 @@
       });
     }
     this.fb = fb;
+    this.gap = this.storeyHeight() || (lay.gap && lay.gap >= 2 ? lay.gap : GAP);
+    var gap = this.gap;
     this.floors = keys.map(function (k, i) {
       return { key: k, name: k === "" ? "Ohne Etage" : floorMeta[k].name, idx: i, y: i * gap, bounds: null };
     });
@@ -364,6 +374,7 @@
       self._buildPlate(f);
     });
     this._buildContext();
+    this._buildShell();
     Object.keys(this.rooms).forEach(function (k) { self._buildRoom(self.rooms[k]); });
 
     // Knoten
@@ -451,17 +462,90 @@
     });
   };
 
-  // Umgebung aus OSM: Nachbargebäude als graue Flächen unter der untersten Etage
+  // Geschosshöhe im 3D-Modus (echte Höhen): aus OSM-Höhe/Geschosszahl, sonst 3 m
+  P.storeyHeight = function () {
+    var l = this.layout || {};
+    if (!l.h3d) return 0;
+    var b = l.building;
+    if (b && b.height > 0 && b.levels > 0) return Math.max(2.4, Math.min(4.5, b.height / b.levels));
+    return 3;
+  };
+  // Höhe eines Umgebungsgebäudes in Metern (OSM-Tag, sonst Schätzung 7 m)
+  P._ctxHeight = function (i) {
+    var h = (this.layout.context_h || [])[i];
+    return h > 0 ? h : 7;
+  };
+
+  // Umgebung aus OSM: flach (Standard) oder – im 3D-Modus – als Quader mit echter Höhe
   P._buildContext = function () {
-    var T = this.T, self = this, base = this.floors.length ? this.floors[0].y - 0.4 : -0.4;
+    var T = this.T, self = this, h3 = !!this.layout.h3d;
+    var base = h3 ? (this.floors.length ? this.floors[0].y : 0) : (this.floors.length ? this.floors[0].y - 0.4 : -0.4);
+    if (this._ctxGrp) { this._bd.remove(this._ctxGrp); this._disposeTree(this._ctxGrp); }
+    var grp = this._ctxGrp = new T.Group(); this._bd.add(grp);
+    this._ctxMeshes = [];
     (this.layout.context || []).forEach(function (pts, i) {
       var shape = new T.Shape(pts.map(function (q) { return new T.Vector2(q[0], -q[1]); }));
-      var m = new T.Mesh(new T.ShapeGeometry(shape), new T.MeshBasicMaterial({ color: 0x9e9e9e, transparent: true, opacity: 0.28, side: T.DoubleSide, depthWrite: false }));
+      var m;
+      if (h3) {
+        var hh = self._ctxHeight(i);
+        var geo = new T.ExtrudeGeometry(shape, { depth: hh, bevelEnabled: false });
+        m = new T.Mesh(geo, new T.MeshLambertMaterial({ color: 0xc9c4bb, transparent: true, opacity: 0.92 }));
+        var eg = new T.LineSegments(new T.EdgesGeometry(geo, 25), new T.LineBasicMaterial({ color: 0x8a847a }));
+        eg.rotation.x = -Math.PI / 2; eg.position.y = base; grp.add(eg);
+      } else {
+        m = new T.Mesh(new T.ShapeGeometry(shape), new T.MeshBasicMaterial({ color: 0x9e9e9e, transparent: true, opacity: 0.28, side: T.DoubleSide, depthWrite: false }));
+        var loop = pts.concat([pts[0]]).map(function (q) { return new T.Vector3(q[0], base + 0.01, q[1]); });
+        grp.add(new T.Line(new T.BufferGeometry().setFromPoints(loop), new T.LineBasicMaterial({ color: 0x757575, transparent: true, opacity: 0.8 })));
+      }
       m.rotation.x = -Math.PI / 2; m.position.y = base; m.userData.ctx = i;
-      var loop = pts.concat([pts[0]]).map(function (q) { return new T.Vector3(q[0], base + 0.01, q[1]); });
-      var ln = new T.Line(new T.BufferGeometry().setFromPoints(loop), new T.LineBasicMaterial({ color: 0x757575, transparent: true, opacity: 0.8 }));
-      self.world.add(m); self.world.add(ln); self._ctxMeshes.push(m);
+      grp.add(m); self._ctxMeshes.push(m);
     });
+    this._applyRot();
+  };
+
+  // Eigenes Gebäude im 3D-Modus: durchscheinende Hülle über allen Etagen
+  P._buildShell = function () {
+    var T = this.T;
+    if (!this.layout.h3d || !this.bld || !this.floors.length) return;
+    var f0 = this.floors[0], top = this.floors[this.floors.length - 1].y + this.gap, hh = this.bld.height > 0 ? Math.max(this.bld.height, top - f0.y) : top - f0.y;
+    var pts = this.bld.points, shape = new T.Shape(pts.map(function (q) { return new T.Vector2(q[0], -q[1]); }));
+    var geo = new T.ExtrudeGeometry(shape, { depth: hh, bevelEnabled: false });
+    var m = new T.Mesh(geo, new T.MeshLambertMaterial({ color: 0x90a4ae, transparent: true, opacity: 0.13, depthWrite: false }));
+    m.rotation.x = -Math.PI / 2; m.position.y = f0.y; m.renderOrder = 5;
+    var eg = new T.LineSegments(new T.EdgesGeometry(geo, 25), new T.LineBasicMaterial({ color: 0x546e7a, transparent: true, opacity: 0.75 }));
+    eg.rotation.x = -Math.PI / 2; eg.position.y = f0.y;
+    this.world.add(m); this.world.add(eg);
+  };
+
+  P._disposeTree = function (o) {
+    o.traverse(function (c) {
+      if (c.geometry) c.geometry.dispose();
+      if (c.material) { if (c.material.map) c.material.map.dispose(); c.material.dispose(); }
+    });
+  };
+
+  // Drehung des Hintergrunds (Kacheln + Umgebung) um den Standortpunkt; Winkel im Uhrzeigersinn, von oben gesehen
+  P._pivotXZ = function () {
+    var g = this.layout.geo;
+    if (g) return [g.ox || 0, g.oz || 0];
+    if (this.fb) return [(this.fb.minX + this.fb.maxX) / 2, (this.fb.minZ + this.fb.maxZ) / 2];
+    return [0, 0];
+  };
+  P._applyRot = function () {
+    var p = this._pivotXZ();
+    this._pivot.position.set(p[0], 0, p[1]);
+    this._bd.position.set(-p[0], 0, -p[1]);
+    this._pivot.rotation.y = -(this.layout.rot || 0) * Math.PI / 180;
+  };
+  P.getRot = function () { return this.layout.rot || 0; };
+  P.setRot = function (deg, final) {
+    deg = Math.round((((+deg || 0) + 180) % 360 + 360) % 360 - 180) ; 
+    this.layout.rot = deg; this._applyRot();
+    if (final !== false) this._emitChange();
+  };
+  P.setH3d = function (on) {
+    this.layout.h3d = !!on; this._emitChange();
+    this.setData(this.data, this.layout, true); this.fit();
   };
 
   P._buildRoom = function (r) {
@@ -884,10 +968,11 @@
   };
 
   // OSM: Gebäude + Umgebung setzen (Koordinaten in Metern)
-  P.setBuilding = function (building, context, geo) {
+  P.setBuilding = function (building, context, geo, ctxH) {
     if (geo) this.layout.geo = Object.assign({ style: (this.layout.geo && this.layout.geo.style) || "off" }, geo);
     this.layout.building = building || null;
     this.layout.context = context || [];
+    this.layout.context_h = ctxH || [];
     this.layout.floors = {};          // Etagenplatten folgen wieder dem Umriss
     this._emitChange();
     this.setData(this.data, this.layout, false);
@@ -896,20 +981,29 @@
   P.selectBuilding = function (i) {
     var ctx = (this.layout.context || []).slice(), pts = ctx[i];
     if (!pts) return;
-    var old = this.layout.building;
-    ctx.splice(i, 1);
-    if (old && old.points) ctx.push(old.points);
-    this.layout.building = { points: pts, name: "", levels: null, osm_id: "" };
-    this.layout.context = ctx;
+    var old = this.layout.building, hs = (this.layout.context_h || []).slice(), nh = hs[i];
+    ctx.splice(i, 1); hs.splice(i, 1);
+    if (old && old.points) { ctx.push(old.points); hs.push(old.height || null); }
+    this.layout.building = { points: pts, name: "", levels: null, osm_id: "", height: nh || null };
+    this.layout.context = ctx; this.layout.context_h = hs;
     this.layout.floors = {};
     this._emitChange();
     this.setData(this.data, this.layout, true);
   };
   // ── Echte Karte (OSM-/Satelliten-Kacheln) als Boden unter den Etagen ───────
+  // Je Stil eine Kette von Anbietern: schlägt der erste komplett fehl (z. B. OSM verlangt einen Referer,
+  // den HA per Referrer-Policy unterdrückt, oder blockiert), wird automatisch der nächste benutzt.
   var TILE_Z = 19, TILE_R = 2, TILE_SRC = {
-    osm: { url: function (z, x, y) { return "https://tile.openstreetmap.org/" + z + "/" + x + "/" + y + ".png"; }, attr: "© OpenStreetMap-Mitwirkende" },
-    sat: { url: function (z, x, y) { return "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/" + z + "/" + y + "/" + x; }, attr: "Bilder © Esri, Maxar, Earthstar Geographics" }
+    osm: [
+      { url: function (z, x, y) { return "https://tile.openstreetmap.org/" + z + "/" + x + "/" + y + ".png"; }, attr: "© OpenStreetMap-Mitwirkende" },
+      { url: function (z, x, y) { return "https://" + "abcd"[(x + y) % 4] + ".basemaps.cartocdn.com/rastertiles/voyager/" + z + "/" + x + "/" + y + ".png"; }, attr: "© OpenStreetMap-Mitwirkende © CARTO" },
+      { url: function (z, x, y) { return "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/" + z + "/" + y + "/" + x; }, attr: "Karte © Esri, HERE, Garmin, OpenStreetMap-Mitwirkende" }
+    ],
+    sat: [
+      { url: function (z, x, y) { return "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/" + z + "/" + y + "/" + x; }, attr: "Bilder © Esri, Maxar, Earthstar Geographics" }
+    ]
   };
+  FmvMap.TILE_SRC = TILE_SRC;
   function lon2x(lon, z) { return (lon + 180) / 360 * Math.pow(2, z); }
   function lat2y(lat, z) { var r = lat * Math.PI / 180; return (1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * Math.pow(2, z); }
   function x2lon(x, z) { return x / Math.pow(2, z) * 360 - 180; }
@@ -930,27 +1024,45 @@
     var kx = Math.cos(g.lat * Math.PI / 180) * 111320, kz = 110540;
     return { lat: g.lat - (z - g.oz) / kz, lon: g.lon + (x - g.ox) / kx };
   };
-  P._buildGeo = function () {
+  P._buildGeo = function (prov) {
     var self = this, T = this.T, g = this.geoOrigin(), style = this.geoStyle();
-    if (this._geoGroup) { this.scene.remove(this._geoGroup); this._geoGroup.traverse(function (o) { if (o.material) { if (o.material.map) o.material.map.dispose(); o.material.dispose(); } if (o.geometry) o.geometry.dispose(); }); this._geoGroup = null; }
-    if (this.cb.onGeo) this.cb.onGeo(style === "off" || !g ? "" : TILE_SRC[style].attr);
-    if (!g || style === "off" || !TILE_SRC[style]) return;
-    var src = TILE_SRC[style], kx = Math.cos(g.lat * Math.PI / 180) * 111320, kz = 110540;
+    if (this._geoGroup) { this._bd.remove(this._geoGroup); this._disposeTree(this._geoGroup); this._geoGroup = null; }
+    var chain = TILE_SRC[style];
+    if (prov === undefined) this._prov = 0; else this._prov = prov;
+    if (!g || style === "off" || !chain) { if (this.cb.onGeo) this.cb.onGeo(""); return; }
+    var src = chain[Math.min(this._prov, chain.length - 1)];
+    if (this.cb.onGeo) this.cb.onGeo(src.attr);
+    var kx = Math.cos(g.lat * Math.PI / 180) * 111320, kz = 110540;
     var cx = Math.floor(lon2x(g.lon, TILE_Z)), cy = Math.floor(lat2y(g.lat, TILE_Z));
-    var grp = new T.Group(); this._geoGroup = grp; this.scene.add(grp);
-    var loader = new T.TextureLoader(); loader.setCrossOrigin("anonymous");
+    var grp = new T.Group(); this._geoGroup = grp; this._bd.add(grp);
+    var total = (2 * TILE_R + 1) * (2 * TILE_R + 1), ok = 0, bad = 0;
+    var done = function () {
+      if (ok + bad < total || self._geoGroup !== grp || ok > 0) return;
+      if (self._prov + 1 < chain.length) {   // alle Kacheln dieses Anbieters fehlgeschlagen → nächster Anbieter
+        if (self.cb.onNotice) self.cb.onNotice("Kartenkacheln nicht ladbar – wechsle zu " + chain[self._prov + 1].attr.replace(/^.*© /, ""));
+        self._buildGeo(self._prov + 1);
+      } else if (self.cb.onNotice) self.cb.onNotice("Kartenkacheln konnten nicht geladen werden (Internetzugang des Browsers prüfen).");
+    };
     for (var dx = -TILE_R; dx <= TILE_R; dx++) for (var dy = -TILE_R; dy <= TILE_R; dy++) (function (tx, ty) {
       var x0 = (x2lon(tx, TILE_Z) - g.lon) * kx + g.ox, x1 = (x2lon(tx + 1, TILE_Z) - g.lon) * kx + g.ox;
       var z0 = -(y2lat(ty, TILE_Z) - g.lat) * kz + g.oz, z1 = -(y2lat(ty + 1, TILE_Z) - g.lat) * kz + g.oz;
-      loader.load(src.url(TILE_Z, tx, ty), function (tex) {
-        if (self._geoGroup !== grp) { tex.dispose(); return; }
+      // Eigenes <img> mit referrerPolicy: HA setzt "no-referrer"/"same-origin", OSM lehnt Anfragen ohne Referer ab (403).
+      var img = new Image();
+      img.crossOrigin = "anonymous";
+      img.referrerPolicy = "origin";
+      img.onload = function () {
+        if (self._geoGroup !== grp) return;
+        var tex = new T.Texture(img); tex.needsUpdate = true;
         tex.colorSpace = T.SRGBColorSpace || tex.colorSpace;
         var m = new T.Mesh(new T.PlaneGeometry(Math.abs(x1 - x0), Math.abs(z1 - z0)),
           new T.MeshBasicMaterial({ map: tex, depthWrite: false }));
         m.rotation.x = -Math.PI / 2; m.position.set((x0 + x1) / 2, -0.12, (z0 + z1) / 2); m.renderOrder = -10;
-        grp.add(m);
-      }, undefined, function () { /* Kachel nicht ladbar – Lücke bleibt */ });
+        grp.add(m); ok++; done();
+      };
+      img.onerror = function () { bad++; done(); };
+      img.src = src.url(TILE_Z, tx, ty);
     })(cx + dx, cy + dy);
+    this._applyRot();
   };
 
   P.buildingInfo = function () {
@@ -1001,10 +1113,10 @@
   P.resetNode = function (id) { delete this.layout.nodes[id]; this._emitChange(); this.setData(this.data, this.layout, true); };
   P.resetLayout = function () {
     var l = this.layout;   // OSM-Umriss und Abstand bleiben, alles andere wird zurückgesetzt
-    this.layout = { rooms: {}, nodes: {}, floors: {}, walls: {}, building: l.building || null, context: l.context || [], gap: l.gap || null, geo: l.geo || null };
+    this.layout = { rooms: {}, nodes: {}, floors: {}, walls: {}, building: l.building || null, context: l.context || [], context_h: l.context_h || [], gap: l.gap || null, geo: l.geo || null, rot: l.rot || 0, h3d: !!l.h3d };
     this._emitChange(); this.setData(this.data, this.layout, true);
   };
-  P.clearBuilding = function () { this.layout.building = null; this.layout.context = []; this.layout.floors = {}; this._emitChange(); this.setData(this.data, this.layout, true); };
+  P.clearBuilding = function () { this.layout.building = null; this.layout.context = []; this.layout.context_h = []; this.layout.floors = {}; this._emitChange(); this.setData(this.data, this.layout, true); };
   P.placedIds = function () {
     var self = this;
     return Object.keys(this.pos).filter(function (id) { return !self.pos[id].auto; });
@@ -1057,6 +1169,14 @@
   }
 
   /** Overpass-JSON ("out geom") → {building, context} in Metern, Norden = oben (−z), Ursprung = Gebäude-Ecke. */
+  function osmHeight(t) {
+    var h = parseFloat(String(t.height || t["building:height"] || "").replace(",", "."));
+    if (!(h > 0)) {
+      var lv = parseFloat(t["building:levels"]);
+      if (lv > 0) h = lv * 3 + (parseFloat(t["roof:levels"]) > 0 ? 2 : 0);
+    }
+    return h > 0 && h < 400 ? Math.round(h * 10) / 10 : null;
+  }
   FmvMap.parseOsm = function (json, lat0, lon0) {
     var kx = Math.cos(lat0 * Math.PI / 180) * 111320, kz = 110540, polys = [];
     ((json && json.elements) || []).forEach(function (el) {
@@ -1077,18 +1197,18 @@
       var bd = 40;
       polys.forEach(function (p) { var d = distToPoly(home0, p.pts); if (d < bd) { bd = d; home = p; } });
     }
-    if (!home) return { building: null, context: [], found: polys.length };
+    if (!home) return { building: null, context: [], context_h: [], found: polys.length };
     var minX = 1e9, minZ = 1e9;
     home.pts.forEach(function (q) { minX = Math.min(minX, q[0]); minZ = Math.min(minZ, q[1]); });
     var ox = 1.5 - minX, oz = 1.5 - minZ;
     var shift = function (pts) { return pts.map(function (q) { return [Math.round((q[0] + ox) * 100) / 100, Math.round((q[1] + oz) * 100) / 100]; }); };
     var t = home.tags, addr = [t["addr:street"], t["addr:housenumber"]].filter(Boolean).join(" ");
     var lv = parseFloat(t["building:levels"]);
-    var building = { points: shift(home.pts), name: t.name || addr || "", levels: isNaN(lv) ? null : lv, osm_id: home.id };
-    var ctx = polys.filter(function (p) { return p !== home && p.area > 4 && distToPoly(home0, p.pts) < 150; })
-      .sort(function (a, b) { return distToPoly(home0, a.pts) - distToPoly(home0, b.pts); }).slice(0, 60)
-      .map(function (p) { return shift(p.pts); });
-    return { building: building, context: ctx, found: polys.length, geo: { lat: lat0, lon: lon0, ox: Math.round(ox * 100) / 100, oz: Math.round(oz * 100) / 100 } };
+    var building = { points: shift(home.pts), name: t.name || addr || "", levels: isNaN(lv) ? null : lv, osm_id: home.id, height: osmHeight(t) };
+    var ctxP = polys.filter(function (p) { return p !== home && p.area > 4 && distToPoly(home0, p.pts) < 150; })
+      .sort(function (a, b) { return distToPoly(home0, a.pts) - distToPoly(home0, b.pts); }).slice(0, 60);
+    var ctx = ctxP.map(function (p) { return shift(p.pts); }), ctxH = ctxP.map(function (p) { return osmHeight(p.tags); });
+    return { building: building, context: ctx, context_h: ctxH, found: polys.length, geo: { lat: lat0, lon: lon0, ox: Math.round(ox * 100) / 100, oz: Math.round(oz * 100) / 100 } };
   };
 
   window.FmvMap = FmvMap;

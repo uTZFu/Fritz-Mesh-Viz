@@ -43,7 +43,7 @@ def _points(raw: Any, limit: int = MAX_POINTS) -> list[list[float]]:
 
 def sanitize(raw: Any) -> dict:
     """Nur bekannte Felder und Zahlen im erlaubten Bereich übernehmen."""
-    out: dict = {"rooms": {}, "nodes": {}, "floors": {}, "walls": {}, "building": None, "context": [], "gap": None, "geo": None}
+    out: dict = {"rooms": {}, "nodes": {}, "floors": {}, "walls": {}, "building": None, "context": [], "context_h": [], "gap": None, "geo": None, "rot": 0, "h3d": False}
     if not isinstance(raw, dict):
         return out
     rooms = raw.get("rooms")
@@ -102,14 +102,20 @@ def sanitize(raw: Any) -> dict:
         if len(pts) >= 3:
             name = b.get("name")
             levels = _num(b.get("levels"))
+            height = _num(b.get("height"))
             out["building"] = {"points": pts, "name": name[:80] if isinstance(name, str) else "",
-                               "levels": levels, "osm_id": str(b.get("osm_id", ""))[:40]}
+                               "levels": levels, "osm_id": str(b.get("osm_id", ""))[:40],
+                               "height": height if height is not None and 0 < height <= 400 else None}
     ctx = raw.get("context")
     if isinstance(ctx, list):
-        for poly in ctx[:MAX_CONTEXT]:
+        hs = raw.get("context_h")
+        hs = hs if isinstance(hs, list) else []
+        for i, poly in enumerate(ctx[:MAX_CONTEXT]):
             pts = _points(poly, 200)
             if len(pts) >= 3:
                 out["context"].append(pts)
+                h = _num(hs[i]) if i < len(hs) else None
+                out["context_h"].append(round(h, 1) if h is not None and 0 < h <= 400 else None)
     geo = raw.get("geo")
     if isinstance(geo, dict):
         lat, lon, ox, oz = (_num(geo.get(k)) for k in ("lat", "lon", "ox", "oz"))
@@ -117,6 +123,10 @@ def sanitize(raw: Any) -> dict:
         if lat is not None and lon is not None and -90 <= lat <= 90 and -180 <= lon <= 180:
             out["geo"] = {"lat": round(lat, 6), "lon": round(lon, 6), "ox": round(ox or 0, 2), "oz": round(oz or 0, 2),
                           "style": style if style in ("off", "osm", "sat") else "off"}
+    rot = _num(raw.get("rot"))
+    if rot is not None:
+        out["rot"] = round(((rot + 180) % 360) - 180, 1)
+    out["h3d"] = raw.get("h3d") is True
     gap = _num(raw.get("gap"))
     if gap is not None and 2 <= gap <= 40:
         out["gap"] = gap

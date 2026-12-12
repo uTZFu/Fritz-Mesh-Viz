@@ -285,17 +285,26 @@ class HaIndex:
             if len(main) == 1:                      # Hub-Einträge (Hue, Matter-Server …) nicht auf Kinder verteilen
                 entry_hosts.setdefault(main[0].id, []).extend(hosts)
         for dev in self.dev_reg.devices.values():
-            t = {"mac": set(), "ip": set(), "host": set(), "net_mac": set()}
+            t = {"mac": set(), "ip": set(), "host": set(), "net_mac": set(), "serial": set()}
+            ser = serial_token(getattr(dev, "serial_number", None))
+            if ser:
+                t["serial"].add(ser)
             for ctype, cval in dev.connections:
                 m = norm_mac(cval)
-                if len(m) == 12:
+                if len(m) in (12, 16):
                     t["mac"].add(m)
-                    if ctype == dr.CONNECTION_NETWORK_MAC:
+                    if ctype == dr.CONNECTION_NETWORK_MAC and len(m) == 12:
                         t["net_mac"].add(m)
             for ident_t in dev.identifiers:          # meist (Domain, ID), HA erlaubt auch längere Tupel
                 ident = ident_t[1] if len(ident_t) > 1 else ""
-                if isinstance(ident, str) and _MAC_RE.match(ident.strip()):
+                if not isinstance(ident, str):
+                    continue
+                if _MAC_RE.match(ident.strip()):
                     t["mac"].add(norm_mac(ident))
+                elif ident.startswith("serial_"):           # Matter: serial_<Seriennummer>
+                    ser = serial_token(ident[7:])
+                    if ser:
+                        t["serial"].add(ser)
             hosts = list(entry_hosts.get(dev.id, []))
             url = getattr(dev, "configuration_url", None)
             if url:
@@ -312,7 +321,7 @@ class HaIndex:
         return dev.via_device_id if dev else None
 
     def tokens_for_device(self, device_id: str | None) -> dict[str, set]:
-        return self._tokens.get(device_id or "", {"mac": set(), "ip": set(), "host": set(), "net_mac": set()})
+        return self._tokens.get(device_id or "", {"mac": set(), "ip": set(), "host": set(), "net_mac": set(), "serial": set()})
 
     def device(self, device_id: str | None) -> dr.DeviceEntry | None:
         return self.dev_reg.async_get(device_id) if device_id else None
@@ -343,7 +352,16 @@ class HaIndex:
         return None
 
 
-_MAC_RE = re.compile(r"^([0-9a-fA-F]{2}[:\-]?){5}[0-9a-fA-F]{2}$")
+_MAC_RE = re.compile(r"^([0-9a-fA-F]{2}[:\-]?){5}[0-9a-fA-F]{2}$|^([0-9a-fA-F]{2}[:\-]?){7}[0-9a-fA-F]{2}$")   # MAC oder EUI-64 (Zigbee/Thread)
+_BAD_SERIAL = {"unknown", "none", "null", "n/a", "na", "default", "undefined", "serialnumber", "0123456789"}
+
+
+def serial_token(value: Any) -> str:
+    """Seriennummer normalisieren; Platzhalter ('0000000', 'unknown' …) liefern ''."""
+    text = re.sub(r"[^a-z0-9]", "", str(value or "").lower())
+    if len(text) < 6 or text in _BAD_SERIAL or len(set(text)) < 3:
+        return ""
+    return text
 
 
 def is_ipv4(value: str) -> bool:
@@ -1040,9 +1058,14 @@ async def build_graph(hass: HomeAssistant, fritz: dict | None, fritz_status: str
         identity = resolve_identities(graph, idx)
         if identity["merged"]:
             sources["zusammenführung"] = f"{identity['merged']} Geräte aus mehreren Netzen vereint"
-        n_reg = add_registry_devices(graph, idx, master_id, ha_id)
-        if n_reg:
-            sources["ha_geräteliste"] = f"{n_reg} Netzwerkgeräte nur in HA gefunden"
+        reg = add_registry_devices(graph, idx, master_id, ha_id)
+        if reg["added"] or reg["attached"]:
+            sources["ha_geräteliste"] = f"{reg['added']} Netzwerkgeräte nur in HA gefunden, {reg['attached']} zusätzlichen Geräten zugeordnet"
+            second = resolve_identities(graph, idx)          # neue Knoten gegen Seriennummer/Namen abgleichen
+            identity["merged"] += second["merged"]
+            identity["blocked"] += second["blocked"]
+            for k, v in second["passes"].items():
+                identity["passes"][k] = identity["passes"].get(k, 0) + v
         identity["verbunden"] = connect_orphans(graph, ha_id, master_id)
     except Exception as exc:  # noqa: BLE001
         _LOGGER.warning("Geräte-Zusammenführung fehlgeschlagen: %s", exc, exc_info=True)

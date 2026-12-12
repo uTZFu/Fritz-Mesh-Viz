@@ -34,7 +34,7 @@ _LOGGER = logging.getLogger(__name__)
 
 FAMILY = {"ble": "ble", "bt": "ble", "zb": "zb", "mt": "mt", "th": "th", "ha": "reg"}
 SINGLE = ("ip", "ble", "zb", "mt", "th", "reg")      # je Familie höchstens ein Knoten pro Gerät
-MAX_SHARE = {"dev": 6, "mac": 4, "ip": 3, "host": 3}
+MAX_SHARE = {"dev": 6, "mac": 4, "ip": 3, "host": 3, "serial": 2}
 MAX_REGISTRY_NODES = 200
 
 
@@ -59,16 +59,22 @@ def _mac12(value: Any) -> str:
     return m if len(m) == 12 else ""
 
 
+def _hex_id(value: Any) -> str:
+    """MAC (12 Hex) oder EUI-64 (16 Hex: Zigbee-IEEE, Thread-Extended-Address)."""
+    m = norm_mac(value)
+    return m if len(m) in (12, 16) else ""
+
+
 def node_tokens(graph: Graph, idx: HaIndex, node: dict, aliases: list[str]) -> dict[str, set]:
-    t: dict[str, set] = {"dev": set(), "mac": set(), "ip": set(), "host": set(), "name": set()}
+    t: dict[str, set] = {"dev": set(), "mac": set(), "ip": set(), "host": set(), "name": set(), "serial": set()}
     det = node["details"]
-    for m in (node.get("mac"), det.get("bt_source")):
-        if _mac12(m):
-            t["mac"].add(_mac12(m))
+    for m in (node.get("mac"), det.get("bt_source"), det.get("thread_ext")):
+        if _hex_id(m):
+            t["mac"].add(_hex_id(m))
     for key in aliases:
         kind, _, val = key.partition(":")
-        if kind in ("mac", "ble", "bt") and _mac12(val):
-            t["mac"].add(_mac12(val))
+        if kind in ("mac", "ble", "bt", "th", "zb") and _hex_id(val):
+            t["mac"].add(_hex_id(val))
         elif kind == "ip" and is_ipv4(val):
             t["ip"].add(val)
     for ip in [node.get("ip"), *str(det.get("thread_addresses") or "").split(",")]:
@@ -85,6 +91,7 @@ def node_tokens(graph: Graph, idx: HaIndex, node: dict, aliases: list[str]) -> d
         t["mac"] |= reg["mac"]
         t["ip"] |= reg["ip"]
         t["host"] |= reg["host"]
+        t["serial"] |= reg.get("serial", set())
     for nm in (node.get("name"), det.get("ha_name"), det.get("ble_name")):
         k = norm_name(nm)
         if len(k) >= 5 and k != norm_name(node.get("mac")):
@@ -139,9 +146,9 @@ def resolve_identities(graph: Graph, idx: HaIndex) -> dict:
                 out.setdefault(v, []).append(nid)
         return out
 
-    labels = {"dev": "gleiches Gerät in Home Assistant", "mac": "gleiche MAC-/Bluetooth-Adresse",
+    labels = {"serial": "gleiche Seriennummer", "dev": "gleiches Gerät in Home Assistant", "mac": "gleiche MAC-/Bluetooth-Adresse",
               "ip": "gleiche IP-Adresse", "host": "gleicher Hostname"}
-    for kind in ("dev", "mac", "ip", "host"):
+    for kind in ("dev", "mac", "ip", "host", "serial"):
         for _val, ids in bucket(kind).items():
             if not 2 <= len(ids) <= MAX_SHARE[kind]:
                 continue
@@ -202,29 +209,47 @@ def resolve_identities(graph: Graph, idx: HaIndex) -> dict:
     return {"merged": merged, "blocked": cl.blocked, "passes": dict(passes)}
 
 
-def add_registry_devices(graph: Graph, idx: HaIndex, master_id: str | None, ha_id: str) -> int:
-    """HA-Geräte mit Netzwerkbezug (MAC/IP), die in keiner Quelle vorkamen, als Knoten ergänzen."""
+def add_registry_devices(graph: Graph, idx: HaIndex, master_id: str | None, ha_id: str) -> dict:
+    """HA-Geräte mit Netzwerkbezug (MAC/IP) einordnen.
+
+    • passt ein Gerät (MAC/IP) zu genau einem vorhandenen Knoten → es wird diesem Knoten *zugeordnet*
+      (z. B. das HomeKit-Gerät und das Matter-Gerät derselben Lampe; Bereich/Namen fließen ein)
+    • sonst → eigener Knoten, damit nichts fehlt (verbunden wird später in connect_orphans)
+    """
+    by_tok: dict[str, set[str]] = {}
     known_dev: set[str] = set()
-    known_tok: set[str] = set()
     for n in graph.nodes.values():
         known_dev.update(n.get("ha_device_ids") or [])
         if _mac12(n.get("mac")):
-            known_tok.add("mac:" + _mac12(n["mac"]))
+            by_tok.setdefault("mac:" + _mac12(n["mac"]), set()).add(n["id"])
         if n.get("ip"):
-            known_tok.add("ip:" + n["ip"])
-    for key in graph._alias:
-        known_tok.add(key)
-    added = 0
+            by_tok.setdefault("ip:" + n["ip"], set()).add(n["id"])
+    for key, tgt in graph._alias.items():
+        r = graph.resolve(tgt)
+        if r:
+            by_tok.setdefault(key, set()).add(r)
+    added = attached = 0
     for dev in idx.dev_reg.devices.values():
-        if added >= MAX_REGISTRY_NODES:
-            break
         if dev.id in known_dev or dev.disabled_by or dev.via_device_id or str(dev.entry_type or "") == "service":
             continue
         t = idx.tokens_for_device(dev.id)
         if not (t["net_mac"] or t["ip"]):
             continue
-        if any("mac:" + m in known_tok or "ble:" + m in known_tok or "bt:" + m in known_tok for m in t["mac"]) \
-                or any("ip:" + ip in known_tok for ip in t["ip"]):
+        hits: set[str] = set()
+        for m in t["mac"]:
+            for pre in ("mac:", "ble:", "bt:"):
+                hits |= by_tok.get(pre + m, set())
+        for ip in t["ip"]:
+            hits |= by_tok.get("ip:" + ip, set())
+        hits = {graph.resolve(h) for h in hits} - {None}
+        if len(hits) == 1:
+            node = graph.nodes[next(iter(hits))]
+            if dev.id not in node["ha_device_ids"]:
+                node["ha_device_ids"].append(dev.id)
+                graph._by_ha.setdefault(dev.id, node["id"])
+                attached += 1
+            continue
+        if len(hits) > 1 or added >= MAX_REGISTRY_NODES:
             continue
         desc = idx.describe(dev.id)
         ip = sorted(t["ip"])[0] if t["ip"] else ""
@@ -239,7 +264,7 @@ def add_registry_devices(graph: Graph, idx: HaIndex, master_id: str | None, ha_i
         graph.link(master_id or ha_id, nid, NET_WIFI, band="unknown", assumed=True,
                    desc="Netzwerkanbindung unbekannt (angenommen)")
         added += 1
-    return added
+    return {"added": added, "attached": attached}
 
 
 def connect_orphans(graph: Graph, ha_id: str, master_id: str | None) -> int:
