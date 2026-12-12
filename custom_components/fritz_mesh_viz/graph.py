@@ -307,6 +307,10 @@ class HaIndex:
             out[dev.id] = t
         return out
 
+    def via_device(self, device_id: str | None) -> str | None:
+        dev = self.dev_reg.async_get(device_id) if device_id else None
+        return dev.via_device_id if dev else None
+
     def tokens_for_device(self, device_id: str | None) -> dict[str, set]:
         return self._tokens.get(device_id or "", {"mac": set(), "ip": set(), "host": set(), "net_mac": set()})
 
