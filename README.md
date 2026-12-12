@@ -274,3 +274,12 @@ MIT © 2025
 - **Mobilfunk**: Geräte mit der HA-Companion-App, die sich per 4G/5G/LTE melden (Sensoren *Connection type*, *SSID*, *Cellular technology* usw. müssen in der App aktiv sein), erscheinen mit einer eigenen Linie „Mobilfunk" zu Home Assistant.
 - **Apple-Geräte** (HomePod, Apple TV): erscheinen auch dann, wenn HA keine MAC/IP kennt oder sie als untergeordnetes Gerät führt; Border-Router im selben Thread-Netz werden verbunden; nicht zuordenbare Border-Router hängen per WLAN am Router statt an HA.
 - **Karte**: Geräte-Symbole werden beim Hineinzoomen auf einen Bruchteil der Bildhöhe begrenzt.
+
+## Neu in v1.9
+
+- **Entfernungsmodell** (`linkmodel.py`): Die Linienlänge ist jetzt eine geschätzte Entfernung in Metern. Grundlage ist die Reichweitentabelle (Schwellen-RSSI und realistische Innenreichweite je Funktechnik/Rolle) mit Pfadverlust-Exponent 3: bei der Schwellen-RSSI liegt ein Gerät in der mittleren Tabellenreichweite, 20 dB mehr Signal heißt etwa ein Viertel der Entfernung. Unplausibel schwache Werte werden gedeckelt und im Tooltip markiert. Eingangswerte in dieser Reihenfolge: gemessene Feldstärke → LQI (≈ −100 + LQI/4 dBm) → WLAN-Verbindungsrate (grobe Schätzung).
+- **Signalwerte für alle Netze**: Badges zeigen dBm, sonst LQI, sonst Mbit/s; der Statuspunkt richtet sich bei allen Funknetzen nach der Reserve zur Schwelle. RSSI kommt aus der Fritz!Box (RCPI, falls geliefert), aus HA-Sensoren (ESPHome „WiFi Signal", Shelly, Matter-Diagnose, ZHA-RSSI/LQI) und aus der Matter-WLAN-Diagnose.
+- **Online-Erkennung**: Ein Gerät, das die Fritz!Box als inaktiv führt (z. B. ESP32 im WLAN-Sparmodus), dessen HA-Entitäten aber verfügbar sind, gilt als online.
+- **Einheitlicher Linienstil**: Kabel durchgezogen, Funk lang gestrichelt, offline/unbekannt kurz gepunktet und blass – in Netz- und Kartenansicht.
+- **HomeKit-Geräte**: Geräte mit Pairing-Verbindung „BLE" bzw. „CoAP" (Thread) erscheinen auch ohne MAC/IP; Thread-Geräte hängen am Apple-Border-Router (HomePod/Apple TV), sofern vorhanden. Der Link „n nicht dargestellt" in der Statuszeile listet HA-Geräte, die nicht zugeordnet werden konnten, mit Grund.
+- **Skalierung beim Zoomen**: Geräte und Messwerte werden beim Hineinzoomen kleiner (Netz- und Kartenansicht).

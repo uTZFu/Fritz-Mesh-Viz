@@ -145,54 +145,58 @@ function loadScript(src) {
     document.head.appendChild(s);
   });
 }
-function linkAlpha(l) { return l.assumed ? 0.35 : 0.8; }
-// Messwert einer Verbindung für das Badge in der Linienmitte: Text + Qualität 0..1 (nur für den Statuspunkt)
+// Einheitlicher Linienstil für alle Netze:
+//   Kabel = durchgezogen · Funk = lang gestrichelt · offline/verloren/unbekannt = kurz gepunktet und blass
+function linkStyle(l, offline) {
+  var wired = l.net === "lan" || (l.net === "host" && !l.assumed);
+  if (offline || (l.net === "host" && l.assumed)) return { kind: "off", dash: [2, 4], alpha: 0.35 };
+  if (wired) return { kind: "wired", dash: null, alpha: 0.85 };
+  return { kind: "wireless", dash: [10, 6], alpha: l.assumed ? 0.45 : 0.85 };
+}
+function linkAlpha(l, offline) { return linkStyle(l, offline).alpha; }
+// Messwert einer Verbindung für das Badge in der Linienmitte.
+// Anzeige: gemessene Feldstärke (dBm) vor LQI vor Verbindungsrate. Der Statuspunkt richtet sich bei allen Funknetzen
+// nach der Reserve zur nutzbaren Schwelle (margin, dB): ≥ +20 sehr gut, ≥ +8 gut, ≥ 0 knapp, darunter schlecht.
 function linkMetric(l) {
-  if (l.assumed && l.lqi == null && l.rssi == null) return null;
-  var q;
-  if ((l.net === "zigbee" || l.net === "thread") && l.lqi != null) {
-    q = Math.min(1, l.lqi / 255);
-    return { text: "LQI " + l.lqi, q: q, tip: "Link Quality Indicator " + l.lqi + " / 255 (" + Math.round(q * 100) + " %)" };
-  }
-  if (l.rssi != null && (l.net === "ble" || l.net === "zigbee" || l.net === "thread")) {
-    q = Math.max(0, Math.min(1, (l.rssi + 95) / 55));
-    return { text: l.rssi + " dBm", q: q, tip: "RSSI " + l.rssi + " dBm" };
-  }
-  if (l.net === "wifi" || l.net === "lan") {
-    var v = Math.max(l.speed_rx || 0, l.speed_tx || 0);
-    if (!v) return null;
-    q = l.net === "lan" ? (v >= 1000 ? 1 : v >= 100 ? 0.6 : 0.3) : (v >= 600 ? 1 : v >= 200 ? 0.7 : v >= 60 ? 0.45 : 0.2);
-    return { text: v + " Mbit/s", q: q, tip: "Verbindungsrate ↓" + (l.speed_rx || 0) + " / ↑" + (l.speed_tx || 0) + " Mbit/s" };
-  }
-  return null;
-}
-// Signalqualität 0..1 für das Layout (null = unbekannt)
-var WIFI_EXPECT = { "2.4": 300, "5": 1200, "6": 2400, unknown: 600 };
-function linkQuality(l) {
   var c = function (v) { return Math.max(0, Math.min(1, v)); };
-  if ((l.net === "zigbee" || l.net === "thread") && l.lqi != null) return c(l.lqi / 255);
-  if (l.rssi != null) return c((l.rssi + (l.net === "wifi" ? 90 : 95)) / (l.net === "wifi" ? 55 : 55));
-  if (l.net === "wifi") {
-    var v = Math.max(l.speed_rx || 0, l.speed_tx || 0);
-    if (v) return c(Math.sqrt(v / (WIFI_EXPECT[wifiKey(l.band)] || 600)));
+  var hasSig = l.rssi != null || l.lqi != null || l.speed_rx || l.speed_tx;
+  if (l.assumed && !hasSig) return null;
+  var text, tip = [], q = null;
+  if (l.rssi != null) { text = l.rssi + " dBm"; tip.push("Feldstärke " + l.rssi + " dBm" + (l.rssi_src ? " (" + l.rssi_src + ")" : "")); }
+  if (l.lqi != null) { if (!text) text = "LQI " + l.lqi; tip.push("LQI " + l.lqi + " / 255"); }
+  var v = Math.max(l.speed_rx || 0, l.speed_tx || 0);
+  if (v && (l.net === "wifi" || l.net === "lan")) {
+    if (!text) text = v + " Mbit/s";
+    tip.push("Verbindungsrate ↓" + (l.speed_rx || 0) + " / ↑" + (l.speed_tx || 0) + " Mbit/s");
   }
-  return null;
+  if (!text) return null;
+  if (l.margin != null) q = l.margin >= 20 ? 1 : l.margin >= 8 ? 0.7 : l.margin >= 0 ? 0.45 : l.margin >= -8 ? 0.25 : 0.1;
+  else if (l.net === "lan") q = v >= 1000 ? 1 : v >= 100 ? 0.6 : 0.3;
+  else if (v) q = v >= 600 ? 1 : v >= 200 ? 0.7 : v >= 60 ? 0.45 : 0.2;
+  else if (l.lqi != null) q = c(l.lqi / 255);
+  if (l.dist_m != null && l.net !== "lan") {
+    tip.push("≈ " + String(l.dist_m).replace(".", ",") + " m geschätzt (" + (l.dist_basis || "") + ", Profil " + (l.dist_profile || "") + ")"
+      + (l.plausible === false ? " – unplausibel schwach, Wert nur grob" : ""));
+  }
+  return { text: text, q: q == null ? 0.5 : q, tip: tip.join(" · ") };
 }
-// Reichweite (Layout-Einheiten) je Funktechnik bei schlechtem Signal: 2,4 GHz kommt weiter als 5 GHz, 6 GHz am wenigsten
-var REACH = { "2.4": 230, "5": 130, "6": 95, zigbee: 200, thread: 180, ble: 160, mobile: 260, unknown: 170 };
-var BASE_D = { zigbee: 72, thread: 72, ble: 66, wifi: 56 };
-function linkDistance(l, a, b, bySignal) {
-  var key = linkKey(l);
+// Linienlänge: geschätzte Entfernung in Metern (Server, Pfadverlustmodell aus der Reichweitentabelle) × Pixel je Meter.
+// Zusätzlich ein Aufschlag für Naben mit vielen Kindern, damit sich Geräte nicht stapeln.
+var PX_PER_M = 11, MAX_PX = 420;
+var TYPICAL_M = { zigbee: 8, thread: 8, ble: 7, wifi: 12 };   // Abstand ohne Signalmodell
+function linkDistance(l, a, b, bySignal, crowd) {
   var minD = (a ? nodeR(a) : 8) + (b ? nodeR(b) : 8) + 26;
   if (l.net === "host") return Math.max(50, minD);
-  if (l.net === "lan") return Math.max(70, minD);
-  if (l.net === "mobile") return 190;
-  var base = BASE_D[l.net] || 60, reach = REACH[key] || REACH.unknown;
-  if (!bySignal) return Math.max(base + reach * 0.3, minD);
-  var q = linkQuality(l);
-  if (q == null) q = l.assumed ? 0.3 : 0.55;
-  return Math.max(base + reach * Math.pow(1 - q, 1.15), minD);
+  if (l.net === "lan") return Math.max(80, minD);
+  if (l.net === "mobile") return 200;
+  var m = bySignal && l.dist_m != null ? l.dist_m : (TYPICAL_M[l.net] || 10);
+  if (m > 20) m = 20 + Math.sqrt(m - 20) * 3;   // sehr große Schätzwerte stauchen, sonst sprengen sie die Ansicht
+  var ring = crowd ? Math.max(crowd[a && a.id] || 0, crowd[b && b.id] || 0) * 5.5 : 0;
+  return Math.min(MAX_PX, minD + m * PX_PER_M + ring * 0.6);
 }
+// Beim Hineinzoomen werden Knoten und Badges kleiner (Bildschirmgröße wächst nur noch langsam bzw. sinkt)
+function nodeZoomScale(k) { return k > 1 ? Math.pow(k, -0.8) : 1; }
+function badgeZoomScale(k) { return k > 1 ? Math.pow(k, -1.15) : 1; }
 function qualDot(q) { return q >= 0.66 ? "#43a047" : q >= 0.4 ? "#fdd835" : q >= 0.2 ? "#fb8c00" : "#e53935"; }
 function loadMapLibs() {
   if (window.FmvMap && window.FMV_THREE) return Promise.resolve();
@@ -311,7 +315,8 @@ class HomeMeshPanel extends HTMLElement {
     var g = svg.append("g");
     var zoom = d3.zoom().scaleExtent([0.05, 8]).on("zoom", ev => {
       g.attr("transform", ev.transform);
-      this._savedT = ev.transform;
+      this._savedT = ev.transform; this._k = ev.transform.k;
+      if (this._ng && this._tfN) { this._ng.selectAll("g.node").attr("transform", this._tfN); this._bg.selectAll("g.badge").attr("transform", this._tfB); }
       this._labelVis(); this._badgeVis();
     });
     svg.call(zoom).on("dblclick.zoom", null);
@@ -403,18 +408,21 @@ class HomeMeshPanel extends HTMLElement {
 
     if (this._sim) this._sim.stop();
     var bySig = this._f.sigdist !== false;
-    var dist = l => linkDistance(l, byId[lsrc(l)], byId[ltgt(l)], bySig);
+    var crowd = {};
+    ld.forEach(l => { var a = byId[lsrc(l)], b = byId[ltgt(l)]; if (!a || !b || l.net === "host") return;
+      if (nodeTier(b) > nodeTier(a)) crowd[a.id] = (crowd[a.id] || 0) + 1; else if (nodeTier(a) > nodeTier(b)) crowd[b.id] = (crowd[b.id] || 0) + 1; });
+    var dist = l => linkDistance(l, byId[lsrc(l)], byId[ltgt(l)], bySig, crowd);
     var phys = [], seen = {};
     ld.forEach(l => { var k = [lsrc(l), ltgt(l)].sort().join("|"); if (!seen[k]) { seen[k] = 1; phys.push(l); } });
     var warm = Object.keys(old).length > 0;
     this._sim = d3.forceSimulation(nd)
-      .force("link", d3.forceLink(phys).id(d => d.id).distance(dist).strength(l => l.assumed ? 0.25 : 0.55))
+      .force("link", d3.forceLink(phys).id(d => d.id).distance(dist).strength(l => l.assumed ? 0.35 : 0.95).iterations(2))
       .force("charge", d3.forceManyBody().strength(d =>
-        d.role === "master" ? -1800 : nodeTier(d) === 0 ? -1000 : nodeTier(d) === 1 ? -520 : -340).distanceMax(420))
+        d.role === "master" ? -1500 : nodeTier(d) === 0 ? -800 : nodeTier(d) === 1 ? -420 : -230).distanceMax(300))
       .force("center", d3.forceCenter(W / 2, H / 2).strength(0.03))
       .force("x", d3.forceX(W / 2).strength(0.025))
       .force("y", d3.forceY(H / 2).strength(0.025))
-      .force("collide", d3.forceCollide().radius(d => nodeR(d) + (nodeTier(d) === 2 ? 22 : 16)).strength(0.9))
+      .force("collide", d3.forceCollide().radius(d => nodeR(d) + (nodeTier(d) === 2 ? 20 : 16)).strength(1).iterations(2))
       .alphaDecay(0.03);
     if (this._f.radial) {   // Ringlayout wie in den HA-Visualisierungen: Master innen, Router mittig, Endgeräte außen
       var R = Math.min(W, H) / 2 - 40;
@@ -423,14 +431,14 @@ class HomeMeshPanel extends HTMLElement {
     if (warm) this._sim.alpha(0.3);
 
     // ── Links ────────────────────────────────────────────────────────────
+    var off = l => (byId[lsrc(l)] && byId[lsrc(l)].active === false) || (byId[ltgt(l)] && byId[ltgt(l)].active === false);
     var lSel = this._lg.selectAll("line").data(ld, d => d._key);
     lSel.exit().remove();
     var allL = lSel.enter().append("line").attr("stroke-linecap", "round").merge(lSel)
       .attr("stroke", d => (KEYS[linkKey(d)] || KEYS.host).color)
       .attr("stroke-width", d => d.net === "lan" ? 3 : d.net === "wifi" ? 2.5 : d.net === "host" ? 1.5 : 2)
-      .attr("stroke-opacity", linkAlpha)
-      .attr("stroke-dasharray", d => d.assumed ? "3 5" : d.net === "host" ? "2 4" : d.net === "wifi" ? "8 5" : d.net === "ble" ? "4 3" : d.net === "mobile" ? "10 3 2 3"
-        : (d.net === "zigbee" && d.relationship && d.relationship !== "Child" && d.relationship !== "Parent") ? "1 4" : null);
+      .attr("stroke-opacity", d => linkStyle(d, off(d)).alpha)
+      .attr("stroke-dasharray", d => { var st = linkStyle(d, off(d)); return st.dash ? st.dash.join(" ") : null; });
     lSel.select("title").remove();
     allL.append("title").text(d => {
       var a = byId[lsrc(d)], b = byId[ltgt(d)];
@@ -439,7 +447,7 @@ class HomeMeshPanel extends HTMLElement {
       if (d.rssi != null) t += " · RSSI " + d.rssi + " dBm";
       if (d.band) t += " · " + d.band + " GHz";
       if (d.tech) t += " · " + d.tech;
-      var qq = linkQuality(d); if (qq != null) t += " · Signal " + Math.round(qq * 100) + " %";
+      var mt = linkMetric(d); if (mt) t += "\n" + mt.tip;
       return t;
     });
 
@@ -519,6 +527,15 @@ class HomeMeshPanel extends HTMLElement {
       if (typeof l.target !== "object") l.target = byId[l.target];
     });
     this._labelVis(); this._badgeVis();
+    var self = this;
+    // Geräte und Messwerte schrumpfen beim Hineinzoomen (Gegenskalierung), damit man tief hineinschauen kann
+    this._tfN = d => "translate(" + (d.x || 0) + "," + (d.y || 0) + ") scale(" + nodeZoomScale(self._k) + ")";
+    this._tfB = d => {
+      var sx = d.source.x || 0, sy = d.source.y || 0, tx = d.target.x || 0, ty = d.target.y || 0;
+      var dx = tx - sx, dy = ty - sy, len = Math.sqrt(dx * dx + dy * dy) || 1;
+      var off = (d._bi - (d._bt - 1) / 2) * 15 * badgeZoomScale(self._k);
+      return "translate(" + ((sx + tx) / 2 - dy / len * off) + "," + ((sy + ty) / 2 + dx / len * off) + ") scale(" + badgeZoomScale(self._k) + ")";
+    };
     this._sim.on("tick", () => {
       allL.each(function (d) {
         var sx = d.source.x || 0, sy = d.source.y || 0, tx = d.target.x || 0, ty = d.target.y || 0;
@@ -527,13 +544,8 @@ class HomeMeshPanel extends HTMLElement {
         var ox = -dy / len * off, oy = dx / len * off;
         d3.select(this).attr("x1", sx + ox).attr("y1", sy + oy).attr("x2", tx + ox).attr("y2", ty + oy);
       });
-      allB.attr("transform", function (d) {
-        var sx = d.source.x || 0, sy = d.source.y || 0, tx = d.target.x || 0, ty = d.target.y || 0;
-        var dx = tx - sx, dy = ty - sy, len = Math.sqrt(dx * dx + dy * dy) || 1;
-        var off = (d._bi - (d._bt - 1) / 2) * 15;
-        return "translate(" + ((sx + tx) / 2 - dy / len * off) + "," + ((sy + ty) / 2 + dx / len * off) + ")";
-      });
-      allN.attr("transform", d => "translate(" + (d.x || 0) + "," + (d.y || 0) + ")");
+      allB.attr("transform", self._tfB);
+      allN.attr("transform", self._tfN);
     });
     this._sim.on("end", () => {
       var pos = {};
@@ -592,7 +604,10 @@ class HomeMeshPanel extends HTMLElement {
       color: nodeColor, icon: nodeIcon, radius: nodeR,
       isHub: isHub, shape: nodeShape,
       keyColor: k => (KEYS[k] || KEYS.host).color,
-      linkKey: linkKey, linkAlpha: linkAlpha, metric: linkMetric, dotColor: qualDot,
+      linkKey: linkKey, linkAlpha: linkAlpha, linkStyle: linkStyle, offlineLink: l => {
+        if (this._inactFor !== this._data) { this._inactFor = this._data; this._inact = {}; (this._data.nodes || []).forEach(n => { if (n.active === false) this._inact[n.id] = 1; }); }
+        return !!(this._inact[lsrc(l)] || this._inact[ltgt(l)]);
+      }, metric: linkMetric, dotColor: qualDot,
       showBadges: function () { return self._f.badges !== false; },
       onHover: (ev, d) => self._showTip(ev, d),
       onOut: () => self._hideTip(),
@@ -760,6 +775,19 @@ class HomeMeshPanel extends HTMLElement {
     this._bg.attr("display", show ? null : "none");
   }
 
+  _showSkipped() {
+    var rows = (this._data.skipped || []).map(d => "<tr><td>" + esc(d.name) + "</td><td>" + esc(d.integration) + "</td><td>" + esc([d.manufacturer, d.model].filter(Boolean).join(" ")) + "</td><td>" + esc(d.reason) + "</td></tr>").join("");
+    var old = this.querySelector("#skd"); if (old) old.remove();
+    var el = document.createElement("div"); el.id = "skd";
+    el.style.cssText = "position:fixed;inset:6% 8%;z-index:60;background:var(--card-background-color,#fff);color:var(--primary-text-color);border:1px solid var(--divider-color,#ccc);border-radius:10px;box-shadow:0 6px 30px rgba(0,0,0,.35);padding:14px 18px;overflow:auto;font-size:13px";
+    el.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><b>Nicht dargestellte HA-Geräte (' + (this._data.skipped || []).length + ')</b><button class="chip" id="skx">Schließen</button></div>'
+      + '<div style="color:var(--secondary-text-color);margin-bottom:8px">Diese Geräte kennt Home Assistant, aber es gibt keine Netzwerkangabe (MAC/IP/Verbindungsart), mit der sie einer Verbindung zugeordnet werden könnten.</div>'
+      + '<table style="border-collapse:collapse;width:100%"><thead><tr style="text-align:left"><th>Gerät</th><th>Integration</th><th>Hersteller / Modell</th><th>Grund</th></tr></thead><tbody>' + rows + "</tbody></table>"
+      + '<style>#skd td,#skd th{padding:4px 8px;border-bottom:1px solid var(--divider-color,#eee);vertical-align:top}</style>';
+    this.appendChild(el);
+    el.querySelector("#skx").onclick = () => el.remove();
+  }
+
   _updateStatus(vis) {
     var all = this._data.nodes || [];
     var src = this._data.sources || {};
@@ -771,7 +799,13 @@ class HomeMeshPanel extends HTMLElement {
     var zb = this.querySelector("#zscan");
     if (zb) zb.style.display = (src.zha && String(src.zha).indexOf("nicht") !== 0 && String(src.zha).indexOf("Fehler") !== 0) ? "" : "none";
     var el = this.querySelector("#st");
-    if (el) el.innerHTML = vis.nodes.length + " von " + all.length + " Knoten · " + vis.links.length + " Verbindungen &nbsp; " + parts.join(" ");
+    var sk = (this._data.skipped || []).length;
+    var lg = '<svg width="92" height="10" style="vertical-align:middle" title="Linienstil"><line x1="0" y1="5" x2="22" y2="5" stroke="#888" stroke-width="2.5"/><line x1="30" y1="5" x2="56" y2="5" stroke="#888" stroke-width="2" stroke-dasharray="10 6"/><line x1="64" y1="5" x2="92" y2="5" stroke="#888" stroke-width="2" stroke-dasharray="2 4" opacity=".5"/></svg>';
+    if (el) el.innerHTML = vis.nodes.length + " von " + all.length + " Knoten · " + vis.links.length + " Verbindungen &nbsp; " + parts.join(" ")
+      + ' &nbsp; <span title="Durchgezogen = Kabel · lang gestrichelt = Funk · kurz gepunktet/blass = offline oder unbekannt">' + lg + "</span>"
+      + (sk ? ' &nbsp; <a href="#" id="skp" style="color:var(--primary-color)" title="HA-Geräte, die keiner Verbindung zugeordnet werden konnten – mit Begründung">' + sk + " nicht dargestellt</a>" : "");
+    var sl = this.querySelector("#skp");
+    if (sl) sl.onclick = ev => { ev.preventDefault(); this._showSkipped(); };
   }
 
   _dim(hov) {

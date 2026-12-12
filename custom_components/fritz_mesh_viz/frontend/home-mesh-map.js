@@ -125,7 +125,7 @@
   };
   // Geräte-Symbole behalten ihre Größe in der Übersicht, werden beim Hineinzoomen aber auf einen
   // Bruchteil der Bildhöhe begrenzt – sonst wären sie bei starkem Zoom so groß wie ein ganzer Raum.
-  var SPRITE_MAX_FRAC = 0.045;
+  var SPRITE_MAX_FRAC = 0.03;
   P._scaleSprites = function () {
     var sp = this._sprites, cam = this.camera, k = 2 * Math.tan(cam.fov * Math.PI / 360) * SPRITE_MAX_FRAC, i, o, d, cap, want;
     for (i = 0; i < sp.length; i++) {
@@ -134,6 +134,15 @@
       cap = Math.max(0.12, d * k);
       want = Math.min(o.userData.base, cap);
       if (Math.abs(o.scale.x - want) > want * 0.01) o.scale.set(want, want, 1);
+    }
+    // Messwert-Badges und Beschriftungen schrumpfen mit der Kameranähe (weit weg: Normalgröße)
+    var ref = this._refDist || 60, tgt = this.controls.target, dd = cam.position.distanceTo(tgt);
+    var f = Math.max(0.4, Math.min(1, Math.pow(dd / ref, 0.8)));
+    f = Math.round(f * 20) / 20;
+    if (f !== this._tf) {
+      this._tf = f;
+      (this._badges || []).forEach(function (b) { b.obj.element.style.zoom = f; });
+      (this._labels || []).forEach(function (l) { l.element.style.zoom = f; });
     }
   };
   P.stop = function () { this._running = false; if (this._raf) cancelAnimationFrame(this._raf); };
@@ -329,10 +338,15 @@
     }
     this._sprites = []; this._roomMeshes = []; this._handles = [];
     this._plateMeshes = []; this._floorHandles = []; this._wallMeshes = []; this._ctxMeshes = [];
-    this._preview = null;
+    this._preview = null; this._labels = [];
   };
 
   P._label = function (text, css) {
+    var o = this._label0(text, css);
+    (this._labels = this._labels || []).push(o);
+    return o;
+  };
+  P._label0 = function (text, css) {
     return new this.F.CSS2DObject(el("div", "font:600 12px Roboto,sans-serif;white-space:nowrap;color:var(--primary-text-color,#333);text-shadow:0 0 3px var(--card-background-color,#fff),0 0 3px var(--card-background-color,#fff);" + (css || ""), text));
   };
 
@@ -612,16 +626,31 @@
       arr.forEach(function (it, i) { it.bi = i; it.bt = arr.length; self._linkList.push(it); });
     });
     var n = this._linkList.length;
-    var pos = new Float32Array(n * 6), col = new Float32Array(n * 8);
+    var pos = new Float32Array(n * 6), col = new Float32Array(n * 8), pat = new Float32Array(n * 4), len = new Float32Array(n * 2);
     this._linkList.forEach(function (it, i) {
       var c = new T.Color(cb.keyColor(cb.linkKey(it.l)));
-      var a = cb.linkAlpha(it.l);
+      var off = cb.offlineLink ? cb.offlineLink(it.l) : false;
+      it.off = off;
+      var st = cb.linkStyle ? cb.linkStyle(it.l, off) : { dash: null, alpha: 0.8 };
+      // Strichmuster in Szeneneinheiten (Meter): Funk lang gestrichelt, offline kurz gepunktet, Kabel durchgezogen
+      var dp = !st.dash ? [0, 0] : st.kind === "off" ? [0.12, 0.24] : [0.55, 0.32];
+      it.alpha = st.alpha;
+      for (var q = 0; q < 2; q++) { pat[i * 4 + q * 2] = dp[0]; pat[i * 4 + q * 2 + 1] = dp[1]; }
+      var a = st.alpha;
       for (var j = 0; j < 2; j++) { col[i * 8 + j * 4] = c.r; col[i * 8 + j * 4 + 1] = c.g; col[i * 8 + j * 4 + 2] = c.b; col[i * 8 + j * 4 + 3] = a; }
     });
     var geo = new T.BufferGeometry();
     geo.setAttribute("position", new T.BufferAttribute(pos, 3));
-    geo.setAttribute("color", new T.BufferAttribute(col, 4));
-    this._lines = new T.LineSegments(geo, new T.LineBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false }));
+    geo.setAttribute("lcol", new T.BufferAttribute(col, 4));
+    geo.setAttribute("pat", new T.BufferAttribute(pat, 2));
+    geo.setAttribute("ldist", new T.BufferAttribute(len, 1));
+    this._lines = new T.LineSegments(geo, new T.ShaderMaterial({
+      transparent: true, depthWrite: false,
+      vertexShader: "attribute vec4 lcol; attribute vec2 pat; attribute float ldist; varying vec4 vC; varying vec2 vP; varying float vD;" +
+        "void main(){ vC=lcol; vP=pat; vD=ldist; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }",
+      fragmentShader: "varying vec4 vC; varying vec2 vP; varying float vD;" +
+        "void main(){ if (vP.x>0.0 && mod(vD, vP.x+vP.y) > vP.x) discard; gl_FragColor=vC; }"
+    }));
     this._lines.frustumCulled = false;
     this._lines.renderOrder = 2;
     this.world.add(this._lines);
@@ -680,7 +709,10 @@
       var h = 0.55;
       arr[i * 6] = a.x + ox; arr[i * 6 + 1] = a.y + h; arr[i * 6 + 2] = a.z + oz;
       arr[i * 6 + 3] = b.x + ox; arr[i * 6 + 4] = b.y + h; arr[i * 6 + 5] = b.z + oz;
+      var ld = self._lines.geometry.attributes.ldist.array;
+      ld[i * 2] = 0; ld[i * 2 + 1] = Math.sqrt(dx * dx + dz * dz + (b.y - a.y) * (b.y - a.y));
     });
+    this._lines.geometry.attributes.ldist.needsUpdate = true;
     (this._badges || []).forEach(function (bg) {
       var it = bg.it, a = self.pos[it.s], b = self.pos[it.t];
       var dx = b.x - a.x, dz = b.z - a.z, len = Math.sqrt(dx * dx + dz * dz) || 1;
@@ -697,13 +729,13 @@
     this.floors.forEach(function (f) { if (f.group) f.group.visible = (sel === "all" || sel === f.key); });
     // Linien: nur zwischen sichtbaren Etagen (Rest per Alpha 0 ausblenden)
     if (this._lines) {
-      var colA = this._lines.geometry.attributes.color.array, cb = this.cb;
+      var colA = this._lines.geometry.attributes.lcol.array, cb = this.cb;
       this._linkList.forEach(function (it, i) {
         var vis = sel === "all" || (self.pos[it.s].floor === sel && self.pos[it.t].floor === sel);
-        var a = vis ? cb.linkAlpha(it.l) : 0;
+        var a = vis ? (it.alpha != null ? it.alpha : 0.8) : 0;
         colA[i * 8 + 3] = a; colA[i * 8 + 7] = a;
       });
-      this._lines.geometry.attributes.color.needsUpdate = true;
+      this._lines.geometry.attributes.lcol.needsUpdate = true;
     }
     this._applyBadgeVisibility();
   };
@@ -736,6 +768,7 @@
     }
     this.camera.lookAt(this.controls.target);
     this.controls.update();
+    this._refDist = this.camera.position.distanceTo(this.controls.target); this._tf = 0;
   };
 
   // ── Interaktion ───────────────────────────────────────────────────────────

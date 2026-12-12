@@ -23,6 +23,8 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import floor_registry as fr
 
+from .linkmodel import annotate as annotate_links
+
 _LOGGER = logging.getLogger(__name__)
 
 # Netze (für Filter/Farben im Frontend)
@@ -223,6 +225,7 @@ class Graph:
 
 class HaIndex:
     def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
         self.dev_reg = dr.async_get(hass)
         area_reg = ar.async_get(hass)
         self.by_mac: dict[str, str] = {}
@@ -460,6 +463,7 @@ def add_fritz(graph: Graph, idx: HaIndex, fritz: dict) -> str | None:
             l.get("source"), l.get("target"), NET_LAN if band == "LAN" else NET_WIFI,
             band=band, desc=l.get("desc", ""),
             speed_rx=l.get("cur_data_rate_rx", 0), speed_tx=l.get("cur_data_rate_tx", 0),
+            rssi=_num(l.get("rssi")),
         )
     return master_id
 
@@ -949,6 +953,17 @@ def add_matter(hass: HomeAssistant, graph: Graph, idx: HaIndex, ha_id: str) -> s
                 thread_name = nm.decode("utf-8", "replace") if isinstance(nm, bytes) else nm
                 extra["thread_network"] = thread_name
 
+        if net == "wifi":
+            try:
+                wcl = node.get_cluster(0, Clusters.WiFiNetworkDiagnostics)
+                w_rssi = getattr(wcl, "rssi", None) if wcl else None
+                if isinstance(w_rssi, int) and -110 <= w_rssi <= -10:
+                    extra["wifi_rssi"] = w_rssi
+                ch = getattr(wcl, "channelNumber", None) if wcl else None
+                if ch:
+                    extra["wifi_channel"] = ch
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("Matter-WLAN-Diagnose nicht lesbar: %s", exc)
         desc = idx.describe(dev.id)
         fields = dict(name=desc.get("ha_name") or node.name or key, ha_device_id=dev.id,
                       manufacturer=desc.get("manufacturer"), model=desc.get("model"),
@@ -1080,6 +1095,79 @@ async def _read_arp(hass: HomeAssistant) -> dict[str, str]:
 
 # ─────────────────────────────────────────────────────────────────────────────
 
+_SIG_RE = re.compile(r"_(wi_?fi_signal(_strength)?|signal_strength|signal_level|signal|rssi)(_\d+)?$")
+_LQI_RE = re.compile(r"_(lqi|link_?quality)(_\d+)?$")
+_ZB_PLATFORMS = {"zha", "mqtt", "deconz"}
+
+
+def apply_ha_signals(hass: HomeAssistant, graph: Graph, idx: HaIndex) -> str:
+    """Feldstärke/LQI und Erreichbarkeit aus den HA-Entitäten der Geräte übernehmen.
+
+    * WLAN-Geräte (ESPHome, Shelly, Tasmota, Matter …) melden ihre Signalstärke als Sensor
+      (device_class signal_strength, z. B. „WiFi Signal“) – das wird als RSSI an die WLAN-Verbindung geschrieben.
+    * Ist ein Gerät in der Fritz!Box „inaktiv“ (z. B. ESP32 im WLAN-Sparmodus), aber seine HA-Entitäten sind
+      verfügbar, gilt es als online.
+    """
+    ent_reg = er.async_get(hass)
+    n_sig = n_online = 0
+    for node in graph.nodes.values():
+        if node["role"] in ("master", "ha"):
+            continue
+        wifi_dbm = node["details"].get("wifi_rssi")
+        zb_dbm = zb_lqi = None
+        online = False
+        src = ""
+        for did in node.get("ha_device_ids") or []:
+            for ent in er.async_entries_for_device(ent_reg, did):
+                st = hass.states.get(ent.entity_id)
+                if st is None:
+                    continue
+                if st.state != "unavailable":
+                    online = True
+                if st.state in ("unavailable", "unknown", ""):
+                    continue
+                eid = ent.entity_id.lower()
+                try:
+                    val = float(st.state)
+                except ValueError:
+                    continue
+                dc = st.attributes.get("device_class") or ent.device_class or ent.original_device_class
+                if ent.entity_id.startswith("sensor.") and (dc == "signal_strength" or _SIG_RE.search(eid)):
+                    unit = str(st.attributes.get("unit_of_measurement") or "")
+                    dbm = val / 2 - 100 if unit == "%" else (val if val < 0 else None)
+                    if dbm is None or not -110 <= dbm <= -10:
+                        continue
+                    if ent.platform in _ZB_PLATFORMS and node["role"].startswith("zb_"):
+                        zb_dbm = dbm
+                    elif wifi_dbm is None:
+                        wifi_dbm, src = dbm, f"{ent.platform}-Sensor"
+                elif ent.entity_id.startswith("sensor.") and _LQI_RE.search(eid) and 0 <= val <= 255:
+                    zb_lqi = int(val)
+        mine = [l for l in graph.links if node["id"] in (l["source"], l["target"])]
+        wl = [l for l in mine if l["net"] == "wifi"]
+        if wifi_dbm is not None and wl:
+            best = max(wl, key=lambda l: (l.get("speed_rx") or 0) + (l.get("speed_tx") or 0))
+            if best.get("rssi") is None:
+                best["rssi"] = int(wifi_dbm)
+                best["rssi_src"] = src or "Matter-Diagnose"
+                n_sig += 1
+            node["details"]["wifi_rssi"] = int(wifi_dbm)
+        elif wifi_dbm is not None:
+            node["details"]["wifi_rssi"] = int(wifi_dbm)
+        for l in mine:
+            if l["net"] == "zigbee":
+                if zb_dbm is not None and l.get("rssi") is None:
+                    l["rssi"], l["rssi_src"] = int(zb_dbm), "ZHA-Sensor"
+                    n_sig += 1
+                if zb_lqi is not None and l.get("lqi") is None:
+                    l["lqi"] = zb_lqi
+        if online and not node.get("active", True):
+            node["active"] = True
+            node["details"]["online_note"] = "Fritz!Box meldet das Gerät inaktiv (z. B. WLAN-Sparmodus), seine HA-Entitäten sind aber verfügbar"
+            n_online += 1
+    return f"{n_sig} Signalwerte, {n_online} Geräte als online erkannt"
+
+
 async def build_graph(hass: HomeAssistant, fritz: dict | None, fritz_status: str) -> dict:
     graph = Graph()
     idx = HaIndex(hass)
@@ -1117,11 +1205,13 @@ async def build_graph(hass: HomeAssistant, fritz: dict | None, fritz_status: str
 
     from .identity import add_registry_devices, connect_orphans, link_border_routers, resolve_identities
     identity: dict[str, Any] = {}
+    skipped_devices: list[dict] = []
     try:
         identity = resolve_identities(graph, idx)
         if identity["merged"]:
             sources["zusammenführung"] = f"{identity['merged']} Geräte aus mehreren Netzen vereint"
         reg = add_registry_devices(graph, idx, master_id, ha_id)
+        skipped_devices = reg.get("skipped", [])
         if reg["added"] or reg["attached"]:
             sources["ha_geräteliste"] = f"{reg['added']} Netzwerkgeräte nur in HA gefunden, {reg['attached']} zusätzlichen Geräten zugeordnet"
             second = resolve_identities(graph, idx)          # neue Knoten gegen Seriennummer/Namen abgleichen
@@ -1131,12 +1221,15 @@ async def build_graph(hass: HomeAssistant, fritz: dict | None, fritz_status: str
                 identity["passes"][k] = identity["passes"].get(k, 0) + v
         link_border_routers(graph)
         identity["verbunden"] = connect_orphans(graph, ha_id, master_id)
+        sources["signale"] = apply_ha_signals(hass, graph, idx)
+        annotate_links(graph)
     except Exception as exc:  # noqa: BLE001
         _LOGGER.warning("Geräte-Zusammenführung fehlgeschlagen: %s", exc, exc_info=True)
 
     result = graph.as_dict()
     result["merges"] = graph.merge_log
     result["identity"] = identity
+    result["skipped"] = skipped_devices
     result["sources"] = sources
     try:
         result.update(add_spatial(hass, graph))
