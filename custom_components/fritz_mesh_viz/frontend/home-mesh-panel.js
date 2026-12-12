@@ -16,10 +16,11 @@ var KEYS = {
   "zigbee":  { color: "#e53935", label: "Zigbee" },
   "ble":     { color: "#00acc1", label: "Bluetooth" },
   "thread":  { color: "#fdd835", label: "Matter / Thread" },
+  "mobile":  { color: "#ec407a", label: "Mobilfunk" },
   "host":    { color: "#9e9e9e", label: "intern" }
 };
-var CHIPS = ["2.4", "5", "6", "LAN", "zigbee", "ble", "thread"];
-var NET_NAMES = { wifi: "WLAN", lan: "LAN", zigbee: "Zigbee", ble: "Bluetooth", thread: "Thread", matter: "Matter" };
+var CHIPS = ["2.4", "5", "6", "LAN", "zigbee", "ble", "thread", "mobile"];
+var NET_NAMES = { wifi: "WLAN", lan: "LAN", zigbee: "Zigbee", ble: "Bluetooth", thread: "Thread", matter: "Matter", mobile: "Mobilfunk" };
 var ROLE_NAMES = {
   master: "Fritz!Box (Mesh-Master)", repeater: "Mesh-Repeater", client: "Gerät", ha: "Home Assistant",
   zb_coordinator: "Zigbee-Koordinator", zb_router: "Zigbee-Router", zb_end: "Zigbee-Endgerät",
@@ -58,13 +59,13 @@ function linkKey(l) {
   if (l.net === "lan") return "LAN";
   return l.net;
 }
-var KEY_ORDER = ["2.4", "5", "6", "LAN", "zigbee", "ble", "thread", "unknown"];
+var KEY_ORDER = ["2.4", "5", "6", "LAN", "zigbee", "ble", "thread", "mobile", "unknown"];
 var KEYMAP = {};   // Knoten-ID → Liste der Netze, in denen der Knoten Verbindungen hat
 
 function ownNetKeys(n) {
   var out = [];
   (n.networks || []).forEach(function (net) {
-    if (net === "zigbee" || net === "ble") out.push(net);
+    if (net === "zigbee" || net === "ble" || net === "mobile") out.push(net);
     else if (net === "thread" || net === "matter") out.push("thread");
   });
   return out;
@@ -165,6 +166,33 @@ function linkMetric(l) {
   }
   return null;
 }
+// Signalqualität 0..1 für das Layout (null = unbekannt)
+var WIFI_EXPECT = { "2.4": 300, "5": 1200, "6": 2400, unknown: 600 };
+function linkQuality(l) {
+  var c = function (v) { return Math.max(0, Math.min(1, v)); };
+  if ((l.net === "zigbee" || l.net === "thread") && l.lqi != null) return c(l.lqi / 255);
+  if (l.rssi != null) return c((l.rssi + (l.net === "wifi" ? 90 : 95)) / (l.net === "wifi" ? 55 : 55));
+  if (l.net === "wifi") {
+    var v = Math.max(l.speed_rx || 0, l.speed_tx || 0);
+    if (v) return c(Math.sqrt(v / (WIFI_EXPECT[wifiKey(l.band)] || 600)));
+  }
+  return null;
+}
+// Reichweite (Layout-Einheiten) je Funktechnik bei schlechtem Signal: 2,4 GHz kommt weiter als 5 GHz, 6 GHz am wenigsten
+var REACH = { "2.4": 230, "5": 130, "6": 95, zigbee: 200, thread: 180, ble: 160, mobile: 260, unknown: 170 };
+var BASE_D = { zigbee: 72, thread: 72, ble: 66, wifi: 56 };
+function linkDistance(l, a, b, bySignal) {
+  var key = linkKey(l);
+  var minD = (a ? nodeR(a) : 8) + (b ? nodeR(b) : 8) + 26;
+  if (l.net === "host") return Math.max(50, minD);
+  if (l.net === "lan") return Math.max(70, minD);
+  if (l.net === "mobile") return 190;
+  var base = BASE_D[l.net] || 60, reach = REACH[key] || REACH.unknown;
+  if (!bySignal) return Math.max(base + reach * 0.3, minD);
+  var q = linkQuality(l);
+  if (q == null) q = l.assumed ? 0.3 : 0.55;
+  return Math.max(base + reach * Math.pow(1 - q, 1.15), minD);
+}
 function qualDot(q) { return q >= 0.66 ? "#43a047" : q >= 0.4 ? "#fdd835" : q >= 0.2 ? "#fb8c00" : "#e53935"; }
 function loadMapLibs() {
   if (window.FmvMap && window.FMV_THREE) return Promise.resolve();
@@ -187,7 +215,7 @@ class HomeMeshPanel extends HTMLElement {
     this._ready = false; this._svg = null; this._g = null; this._zoom = null;
     this._lg = null; this._ng = null; this._savedT = null; this._fitted = false;
     this._nd = []; this._ld = []; this._pos = {}; this._narrow = false; this._search = "";
-    this._f = { activeOnly: false, unknownBle: false, badges: true, radial: false };
+    this._f = { activeOnly: false, unknownBle: false, badges: true, radial: false, sigdist: true };
     this._tool = "move"; this._mode = "graph"; this._map = null; this._layout = null; this._floorSel = "all"; this._view = "3d"; this._edit = false;
     var self = this;
     CHIPS.forEach(function (k) { self._f[k] = true; });
@@ -295,6 +323,22 @@ class HomeMeshPanel extends HTMLElement {
     this._ng = g.append("g");
   }
 
+  // Suchtext eines Knotens: Name, IDs, Adressen, Hersteller/Modell, Bereich, Etage, Netze, Rolle
+  _hay(n) {
+    if (n._hay && n._hayD === this._data) return n._hay;
+    var d = this._data || {}, parts = [];
+    var area = (d.areas || []).filter(a => a.id === n.area_id)[0];
+    var fl = (d.floors || []).filter(f => f.id === (n.floor_id || (area && area.floor_id)))[0];
+    Object.keys(n).forEach(k => { var v = n[k]; if (typeof v === "string" || typeof v === "number") parts.push(String(v)); });
+    Object.keys(n.details || {}).forEach(k => { var v = n.details[k]; if (typeof v === "string" || typeof v === "number") parts.push(String(v)); });
+    if (area) parts.push(area.name);
+    if (fl) parts.push(fl.name);
+    nodeKeys(n).forEach(k => { parts.push(k); if (KEYS[k]) parts.push(KEYS[k].label || ""); });
+    if (n.role) parts.push(n.role);
+    n._hay = parts.join(" ").toLowerCase(); n._hayD = this._data;
+    return n._hay;
+  }
+
   _visible() {
     var f = this._f;
     var raw = (this._data && this._data.nodes) || [];
@@ -307,6 +351,10 @@ class HomeMeshPanel extends HTMLElement {
       for (var i = 0; i < keys.length; i++) if (f[keys[i]] !== false) return true;
       return false;
     });
+    if (this._search) {   // Freitextsuche: nur Treffer anzeigen (alle Wörter müssen vorkommen)
+      var words = this._search.split(/\s+/).filter(Boolean);
+      nodes = nodes.filter(n => { var h = this._hay(n); return words.every(w => h.indexOf(w) >= 0); });
+    }
     var ids = {};
     nodes.forEach(n => { ids[n.id] = true; });
     var links = ((this._data && this._data.links) || []).filter(l =>
@@ -319,7 +367,7 @@ class HomeMeshPanel extends HTMLElement {
     if (!this._data || !this._g) return;
     var vis = this._visible();
     var lo = this.querySelector("#lo");
-    if (!vis.nodes.length) { this._showError("Keine Geräte gefunden"); return; }
+    if (!vis.nodes.length) { this._showError(this._search ? "Keine Treffer für „" + this._search + "“" : "Keine Geräte gefunden"); return; }
     if (lo) lo.style.display = "none";
 
     // Parallele Verbindungen zwischen demselben Paar nebeneinander zeichnen
@@ -354,25 +402,19 @@ class HomeMeshPanel extends HTMLElement {
     this._updateStatus(vis);
 
     if (this._sim) this._sim.stop();
-    var dist = l => {
-      if (l.net === "host") return 45;
-      if (l.net === "zigbee" || l.net === "thread") return 70;
-      if (l.net === "ble") return 55;
-      var t = byId[ltgt(l)];
-      var sp = t ? (t.tx || 0) + (t.rx || 0) : 0;
-      return sp > 1000 ? 90 : sp > 300 ? 120 : sp > 50 ? 150 : 175;
-    };
+    var bySig = this._f.sigdist !== false;
+    var dist = l => linkDistance(l, byId[lsrc(l)], byId[ltgt(l)], bySig);
     var phys = [], seen = {};
     ld.forEach(l => { var k = [lsrc(l), ltgt(l)].sort().join("|"); if (!seen[k]) { seen[k] = 1; phys.push(l); } });
     var warm = Object.keys(old).length > 0;
     this._sim = d3.forceSimulation(nd)
-      .force("link", d3.forceLink(phys).id(d => d.id).distance(dist).strength(l => l.assumed ? 0.3 : 0.8))
+      .force("link", d3.forceLink(phys).id(d => d.id).distance(dist).strength(l => l.assumed ? 0.25 : 0.55))
       .force("charge", d3.forceManyBody().strength(d =>
-        d.role === "master" ? -1600 : nodeTier(d) === 0 ? -900 : nodeTier(d) === 1 ? -420 : -180))
+        d.role === "master" ? -1800 : nodeTier(d) === 0 ? -1000 : nodeTier(d) === 1 ? -520 : -340).distanceMax(420))
       .force("center", d3.forceCenter(W / 2, H / 2).strength(0.03))
       .force("x", d3.forceX(W / 2).strength(0.025))
       .force("y", d3.forceY(H / 2).strength(0.025))
-      .force("collide", d3.forceCollide().radius(d => nodeR(d) + 14))
+      .force("collide", d3.forceCollide().radius(d => nodeR(d) + (nodeTier(d) === 2 ? 22 : 16)).strength(0.9))
       .alphaDecay(0.03);
     if (this._f.radial) {   // Ringlayout wie in den HA-Visualisierungen: Master innen, Router mittig, Endgeräte außen
       var R = Math.min(W, H) / 2 - 40;
@@ -387,7 +429,7 @@ class HomeMeshPanel extends HTMLElement {
       .attr("stroke", d => (KEYS[linkKey(d)] || KEYS.host).color)
       .attr("stroke-width", d => d.net === "lan" ? 3 : d.net === "wifi" ? 2.5 : d.net === "host" ? 1.5 : 2)
       .attr("stroke-opacity", linkAlpha)
-      .attr("stroke-dasharray", d => d.assumed ? "3 5" : d.net === "host" ? "2 4" : d.net === "wifi" ? "8 5" : d.net === "ble" ? "4 3"
+      .attr("stroke-dasharray", d => d.assumed ? "3 5" : d.net === "host" ? "2 4" : d.net === "wifi" ? "8 5" : d.net === "ble" ? "4 3" : d.net === "mobile" ? "10 3 2 3"
         : (d.net === "zigbee" && d.relationship && d.relationship !== "Child" && d.relationship !== "Parent") ? "1 4" : null);
     lSel.select("title").remove();
     allL.append("title").text(d => {
@@ -396,6 +438,8 @@ class HomeMeshPanel extends HTMLElement {
       if (d.lqi != null) t += " · LQI " + d.lqi;
       if (d.rssi != null) t += " · RSSI " + d.rssi + " dBm";
       if (d.band) t += " · " + d.band + " GHz";
+      if (d.tech) t += " · " + d.tech;
+      var qq = linkQuality(d); if (qq != null) t += " · Signal " + Math.round(qq * 100) + " %";
       return t;
     });
 
@@ -565,7 +609,7 @@ class HomeMeshPanel extends HTMLElement {
     if (!this._data || !this._map || this._map._drag) return;
     var vis = this._visible();
     var lo = this.querySelector("#lo");
-    if (!vis.nodes.length) { this._showError("Keine Geräte gefunden"); return; }
+    if (!vis.nodes.length) { this._showError(this._search ? "Keine Treffer für „" + this._search + "“" : "Keine Geräte gefunden"); return; }
     if (lo) lo.style.display = "none";
     this._updateStatus(vis);
     var cfg = (this._hass && this._hass.config) || {};
@@ -915,6 +959,11 @@ class HomeMeshPanel extends HTMLElement {
       this._saveFilters(); this._render();
     });
     if (q("#cq")) q("#cq").classList.toggle("on", this._f.badges !== false);
+    on("#cd", () => {
+      this._f.sigdist = this._f.sigdist === false; q("#cd").classList.toggle("on", this._f.sigdist !== false); this._saveFilters();
+      this._render();
+    });
+    q("#cd").classList.toggle("on", this._f.sigdist !== false);
     on("#cr", () => {
       this._f.radial = !this._f.radial; q("#cr").classList.toggle("on", this._f.radial); this._saveFilters();
       this._fitted = false; this._render();
@@ -979,7 +1028,7 @@ class HomeMeshPanel extends HTMLElement {
     }
     on("#zscan", () => this._zhaScan());
     var s = q("#search");
-    if (s) s.addEventListener("input", () => { this._search = s.value.trim().toLowerCase(); this._render(); });
+    if (s) s.addEventListener("input", () => { this._search = s.value.trim().toLowerCase(); this._render(); if (this._mode === "graph") setTimeout(() => this._fitNow(), 700); else if (this._map) setTimeout(() => this._map.fit(), 50); });
   }
 
   _status(t) { var el = this.querySelector("#st"); if (el) el.textContent = t; }
@@ -1000,7 +1049,7 @@ class HomeMeshPanel extends HTMLElement {
 .chip.on{opacity:1;background:var(--secondary-background-color,rgba(0,0,0,.06));border-color:var(--primary-color)}
 .cd{width:9px;height:9px;border-radius:50%}
 .sep{width:1px;height:20px;background:var(--divider-color,#e0e0e0);margin:0 4px}
-#search{margin-left:auto;padding:5px 10px;border-radius:16px;border:1px solid var(--divider-color,#e0e0e0);background:var(--primary-background-color);color:var(--primary-text-color);font-size:12px;min-width:120px}
+#search{margin-left:auto;padding:5px 10px;border-radius:16px;border:1px solid var(--divider-color,#e0e0e0);background:var(--primary-background-color);color:var(--primary-text-color);font-size:12px;min-width:120px;width:230px}
 #gw{flex:1;min-height:200px;position:relative;overflow:hidden;background:var(--primary-background-color)}
 #lo{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:15px;color:var(--secondary-text-color);z-index:5;padding:20px;text-align:center}
 #tt{position:absolute;display:none;background:var(--card-background-color,#fff);border:1px solid var(--divider-color,#ddd);border-radius:8px;pointer-events:none;box-shadow:0 4px 20px rgba(0,0,0,.2);width:300px;z-index:50;overflow:hidden;font-size:12.5px;line-height:1.5}
@@ -1047,10 +1096,11 @@ class HomeMeshPanel extends HTMLElement {
     <span class="sep"></span>
     ${chips}
     <button class="chip" id="cu">Unbekannte BLE</button>
+    <button class="chip" id="cd" title="Linienl&auml;nge zeigt die Signalqualit&auml;t: starkes Signal = kurz, schwach = lang (2,4&nbsp;GHz reicht weiter als 5/6&nbsp;GHz). N&auml;herungswert f&uuml;r die Entfernung.">Abstand nach Signal</button>
     <button class="chip" id="cr" title="Ringlayout: Master innen, Router mittig, Endger&auml;te au&szlig;en (wie die HA-Visualisierungen)">Ringlayout</button>
     <button class="chip" id="cq" title="Messwert in der Mitte jeder Verbindung anzeigen: LQI (Zigbee/Thread), RSSI (Bluetooth), Verbindungsrate (WLAN/LAN)">Qualit&auml;tswerte</button>
     <button class="chip on" id="zscan" title="ZHA-Nachbartabellen neu einlesen (wie in der ZHA-Visualisierung)" style="opacity:1">ZHA-Scan</button>
-    <input id="search" type="search" placeholder="Suchen…">
+    <input id="search" type="search" placeholder="Suchen: Name, Raum, Etage, Netz…">
   </div>
   <div class="fb" id="mb" style="display:none">
     <label style="font-size:12px">Etage <select id="mf"><option value="all">Alle Etagen</option></select></label>

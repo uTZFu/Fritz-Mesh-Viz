@@ -266,3 +266,11 @@ MIT © 2025
 - **Karte drehen**: Im Bearbeiten-Modus dreht der Regler „Drehung" Hintergrundkarte und Umgebung gegen den Grundriss (um den Standortpunkt, wird gespeichert). Ein Kompass zeigt Norden.
 - **Straßenkarte lädt wieder**: Kacheln werden mit `referrerPolicy="origin"` geladen (HA unterdrückt sonst den Referer, den OpenStreetMap verlangt). Schlägt ein Anbieter komplett fehl, wird automatisch auf CARTO Voyager und danach Esri Street gewechselt; die Quellenangabe passt sich an.
 - **3D-Gebäude**: Umgebung aus OSM als Quader mit echter Höhe (`height`, `building:levels`, sonst geschätzt 7 m), eigenes Haus als durchscheinende Hülle, Etagen mit realer Geschosshöhe.
+
+## Neu in v1.8
+
+- **Freitextsuche** (beide Ansichten): das Suchfeld filtert auf Treffer – Name, Raum, Etage, Netz, Hersteller/Modell, IP/MAC. Mehrere Wörter = alle müssen passen („zigbee küche").
+- **Netzansicht**: Zigbee-Geräte stehen weiter auseinander. Die **Linienlänge** folgt der Signalqualität (LQI/RSSI/Verbindungsrate) und der Reichweite der Funktechnik (2,4 GHz kommt weiter als 5 GHz, 6 GHz am wenigsten): starkes Signal = kurz, schwach = lang. Schaltbar mit „Abstand nach Signal". Es ist ein Näherungswert, keine Messung.
+- **Mobilfunk**: Geräte mit der HA-Companion-App, die sich per 4G/5G/LTE melden (Sensoren *Connection type*, *SSID*, *Cellular technology* usw. müssen in der App aktiv sein), erscheinen mit einer eigenen Linie „Mobilfunk" zu Home Assistant.
+- **Apple-Geräte** (HomePod, Apple TV): erscheinen auch dann, wenn HA keine MAC/IP kennt oder sie als untergeordnetes Gerät führt; Border-Router im selben Thread-Netz werden verbunden; nicht zuordenbare Border-Router hängen per WLAN am Router statt an HA.
+- **Karte**: Geräte-Symbole werden beim Hineinzoomen auf einen Bruchteil der Bildhöhe begrenzt.

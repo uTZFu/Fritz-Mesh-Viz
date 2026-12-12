@@ -117,10 +117,24 @@
         var az = Math.round(Math.atan2(dx, dz) * 180 / Math.PI);
         if (az !== self._az) { self._az = az; self.cb.onView(az); }
       }
+      self._scaleSprites();
       self.renderer.render(self.scene, self.camera);
       self.labels.render(self.scene, self.camera);
       self._raf = requestAnimationFrame(loop);
     })();
+  };
+  // Geräte-Symbole behalten ihre Größe in der Übersicht, werden beim Hineinzoomen aber auf einen
+  // Bruchteil der Bildhöhe begrenzt – sonst wären sie bei starkem Zoom so groß wie ein ganzer Raum.
+  var SPRITE_MAX_FRAC = 0.045;
+  P._scaleSprites = function () {
+    var sp = this._sprites, cam = this.camera, k = 2 * Math.tan(cam.fov * Math.PI / 360) * SPRITE_MAX_FRAC, i, o, d, cap, want;
+    for (i = 0; i < sp.length; i++) {
+      o = sp[i]; if (!o.userData.base) continue;
+      d = cam.position.distanceTo(o.position);   // Etagengruppen liegen im Ursprung, y steckt in der Position
+      cap = Math.max(0.12, d * k);
+      want = Math.min(o.userData.base, cap);
+      if (Math.abs(o.scale.x - want) > want * 0.01) o.scale.set(want, want, 1);
+    }
   };
   P.stop = function () { this._running = false; if (this._raf) cancelAnimationFrame(this._raf); };
 
@@ -383,7 +397,7 @@
       var p = self.pos[n.id]; if (!p) return;
       var sp = new T.Sprite(new T.SpriteMaterial({ map: self._texture(n), transparent: true, depthWrite: false }));
       var s = cb.radius(n) * 0.15;
-      sp.scale.set(s, s, 1);
+      sp.scale.set(s, s, 1); sp.userData.base = s;
       sp.position.set(p.x, p.y + 0.55, p.z);
       sp.userData.node = n;
       sp.renderOrder = 5;

@@ -209,6 +209,37 @@ def resolve_identities(graph: Graph, idx: HaIndex) -> dict:
     return {"merged": merged, "blocked": cl.blocked, "passes": dict(passes)}
 
 
+APPLE_DOMAINS = {"apple_tv", "airplay"}
+# Modelle, die (bei aktivem Thread) als Border-Router auftreten können – nur als Hinweis, Verbindungen kommen aus echten Daten
+APPLE_BR_MODELS = ("homepod", "apple tv")
+
+
+def is_apple_device(dev: Any) -> bool:
+    """HomePod/Apple TV/… : Hersteller Apple oder Apple-TV-/AirPlay-Integration."""
+    if "apple" in str(dev.manufacturer or "").lower():
+        return True
+    return any(i[0] in APPLE_DOMAINS for i in dev.identifiers)
+
+
+def link_border_routers(graph: Graph) -> int:
+    """Border-Router desselben Thread-Netzes bilden zusammen das Netz (HomePods, Apple TV, Nest Hub …):
+    gestrichelte Thread-Linien zwischen ihnen. Echte Nachbardaten bleiben unberührt."""
+    groups: dict[str, list[str]] = {}
+    for n in graph.nodes.values():
+        if NET_THREAD in n["networks"] and (n["role"] == "thread_br" or "thread_br" in n["sub_roles"]) and n["id"] != "thread_net":
+            groups.setdefault(str(n["details"].get("thread_network") or ""), []).append(n["id"])
+    added = 0
+    for ids in groups.values():
+        ids = sorted(ids, key=lambda i: graph.nodes[i]["name"])[:8]
+        if len(ids) < 2:
+            continue
+        pairs = [(a, b) for i, a in enumerate(ids) for b in ids[i + 1:]] if len(ids) <= 5 else [(ids[0], b) for b in ids[1:]]
+        for a, b in pairs:
+            graph.link(a, b, NET_THREAD, assumed=True, desc="Border-Router im selben Thread-Netz (angenommen)")
+            added += 1
+    return added
+
+
 def add_registry_devices(graph: Graph, idx: HaIndex, master_id: str | None, ha_id: str) -> dict:
     """HA-Geräte mit Netzwerkbezug (MAC/IP) einordnen.
 
@@ -230,10 +261,13 @@ def add_registry_devices(graph: Graph, idx: HaIndex, master_id: str | None, ha_i
             by_tok.setdefault(key, set()).add(r)
     added = attached = 0
     for dev in idx.dev_reg.devices.values():
-        if dev.id in known_dev or dev.disabled_by or dev.via_device_id or str(dev.entry_type or "") == "service":
+        if dev.id in known_dev or dev.disabled_by or str(dev.entry_type or "") == "service":
+            continue
+        apple = is_apple_device(dev)
+        if dev.via_device_id and not apple:
             continue
         t = idx.tokens_for_device(dev.id)
-        if not (t["net_mac"] or t["ip"]):
+        if not (t["net_mac"] or t["ip"]) and not apple:
             continue
         hits: set[str] = set()
         for m in t["mac"]:
@@ -255,12 +289,14 @@ def add_registry_devices(graph: Graph, idx: HaIndex, master_id: str | None, ha_i
         ip = sorted(t["ip"])[0] if t["ip"] else ""
         mac = sorted(t["net_mac"])[0] if t["net_mac"] else ""
         nid = "ha:" + dev.id
+        hint = ("Apple-Gerät aus der HA-Geräteliste (HomeKit/AirPlay) – WLAN/LAN angenommen, genaues Band unbekannt"
+                if apple else "Aus der HA-Geräteliste – in der Fritz!Box nicht gefunden (Verbindungsart unbekannt)")
         graph.add(nid, [NET_WIFI], name=desc.get("ha_name") or dev.id, role="client", ip=ip,
                   mac=":".join(mac[i:i + 2] for i in range(0, 12, 2)).upper() if mac else "",
                   band="unknown", manufacturer=desc.get("manufacturer"), model=desc.get("model"),
                   area=desc.get("area"), ha_device_id=dev.id,
                   details={"ha_name": desc.get("ha_name"),
-                           "hint": "Aus der HA-Geräteliste – in der Fritz!Box nicht gefunden (Verbindungsart unbekannt)"})
+                           "hint": hint})
         graph.link(master_id or ha_id, nid, NET_WIFI, band="unknown", assumed=True,
                    desc="Netzwerkanbindung unbekannt (angenommen)")
         added += 1
