@@ -10,6 +10,7 @@
 (function () {
   "use strict";
 
+  var DEF_H = 2.8, REAL_GAP = 3.2;
   var GAP = 10;          // Abstand zwischen den Etagen
   var SPACING = 1.25;    // Raster für automatisch platzierte Geräte
   var ROW_MAX = 26;      // maximale Breite einer Raumreihe
@@ -176,13 +177,14 @@
     if (this.geoStyle() !== "off" && !this._geoGroup) this._buildGeo();
     if (!keepCamera || !this._fitted) { this._fitted = true; this.fit(); }
   };
-  P.setFloor = function (sel) { this.floorSel = sel || "all"; this._applyFloorVisibility(); this.fit(); };
+  P.setFloor = function (sel) { this.floorSel = sel || "all"; this._applyFloorVisibility(); this._buildVerts(); this.fit(); };
   P.setEdit = function (on) {
     this.edit = !!on;
     var i;
     for (i = 0; i < this._handles.length; i++) this._handles[i].visible = this.edit;
     for (i = 0; i < this._floorHandles.length; i++) this._floorHandles[i].visible = this.edit;
     if (!this.edit) this._endWall();
+    this._buildVerts();
     this._cursor();
   };
   P.setTool = function (t) { this.tool = t; this._endWall(); this._cursor(); };
@@ -238,11 +240,20 @@
       });
     }
     this.fb = fb;
-    this.gap = this.storeyHeight() || (lay.gap && lay.gap >= 2 ? lay.gap : GAP);
-    var gap = this.gap;
+    // Standard: realistische Geschosshöhe; Erdgeschoss (Ebene 0) liegt auf Höhe 0, Keller darunter
+    this.gap = lay.gap && lay.gap >= 2 ? lay.gap : (lay.house !== false ? REAL_GAP : GAP);
+    var gap = this.gap, base = 0, bi = -1;
+    keys.forEach(function (k, i) { if (bi < 0 && k !== "" && floorMeta[k].level >= 0) bi = i; });
+    if (bi >= 0) base = bi;
     this.floors = keys.map(function (k, i) {
-      return { key: k, name: k === "" ? "Ohne Etage" : floorMeta[k].name, idx: i, y: i * gap, bounds: null };
+      var st = lay.floors && lay.floors[k];
+      return { key: k, name: k === "" ? "Ohne Etage" : floorMeta[k].name, idx: i, level: k === "" ? null : floorMeta[k].level,
+        y: st && typeof st.elev === "number" ? st.elev : (i - base) * gap,
+        h: st && st.h > 0 ? st.h : DEF_H, bounds: null, poly: null };
     });
+    var topY = -1e9;
+    this.floors.forEach(function (f) { topY = Math.max(topY, f.y + f.h); });
+    this.floors.forEach(function (f) { f.top = f.y + f.h >= topY - 1e-6; });
     var floorByKey = {};
     this.floors.forEach(function (f) { floorByKey[f.key] = f; });
 
@@ -316,7 +327,13 @@
       if (minX > maxX) { minX = 0; minZ = 0; maxX = 6; maxZ = 5; }
       f.bounds = { minX: minX - 1.5, minZ: minZ - 1.5, maxX: maxX + 1.5, maxZ: maxZ + 1.5 };
       var sr = lay.floors[f.key];
-      if (sr) { f.bounds = { minX: sr.x, minZ: sr.z, maxX: sr.x + sr.w, maxZ: sr.z + sr.d }; f.stored = true; }
+      if (sr && sr.poly && sr.poly.length >= 3) {
+        f.poly = sr.poly.map(function (q) { return [q[0], q[1]]; });
+        var bx = { minX: 1e9, minZ: 1e9, maxX: -1e9, maxZ: -1e9 };
+        f.poly.forEach(function (q) { bx.minX = Math.min(bx.minX, q[0]); bx.maxX = Math.max(bx.maxX, q[0]); bx.minZ = Math.min(bx.minZ, q[1]); bx.maxZ = Math.max(bx.maxZ, q[1]); });
+        f.bounds = bx; f.stored = true;
+      }
+      else if (sr) { f.bounds = { minX: sr.x, minZ: sr.z, maxX: sr.x + sr.w, maxZ: sr.z + sr.d }; f.stored = true; }
       else if (fb) { f.bounds = { minX: fb.minX, minZ: fb.minZ, maxX: fb.maxX, maxZ: fb.maxZ }; f.stored = false; }
       else f.stored = false;
     });
@@ -402,7 +419,6 @@
       self._buildPlate(f);
     });
     this._buildContext();
-    this._buildShell();
     Object.keys(this.rooms).forEach(function (k) { self._buildRoom(self.rooms[k]); });
 
     // Knoten
@@ -428,6 +444,7 @@
     this._buildWalls();
     this._buildLinks();
     this._applyFloorVisibility();
+    this._buildVerts();
     this.setEdit(this.edit);
   };
 
@@ -438,8 +455,9 @@
       grp.remove(o); if (o.geometry) o.geometry.dispose(); if (o.material) o.material.dispose();
       self._plateMeshes = self._plateMeshes.filter(function (m) { return m !== o; });
     });
-    var plate, edge, pts = null;
-    if (this.bld && fb) {
+    var plate, edge, pts = null, extras = [];
+    if (f.poly) pts = f.poly;
+    else if (this.bld && fb) {
       var fw = Math.max(0.01, fb.maxX - fb.minX), fd = Math.max(0.01, fb.maxZ - fb.minZ);
       pts = this.bld.points.map(function (q) { return [b.minX + (q[0] - fb.minX) / fw * w, b.minZ + (q[1] - fb.minZ) / fd * d]; });
     }
@@ -458,7 +476,22 @@
     }
     plate.userData.plate = f.key;
     grp.add(plate); grp.add(edge);
-    f._plateObjs = [plate, edge]; f.plate = plate;
+    f._pts = pts ? pts.map(function (q) { return [q[0], q[1]]; }) : [[b.minX, b.minZ], [b.maxX, b.minZ], [b.maxX, b.maxZ], [b.minX, b.maxZ]];
+    if (this.layout.house !== false) {   // Haus: jede Ebene als durchscheinender Baukörper, oberste Ebene mit Dach
+      var hs = new T.Shape(f._pts.map(function (q) { return new T.Vector2(q[0], -q[1]); }));
+      var hg = new T.ExtrudeGeometry(hs, { depth: f.h, bevelEnabled: false });
+      var vol = new T.Mesh(hg, new T.MeshLambertMaterial({ color: 0xb0bec5, transparent: true, opacity: 0.16, depthWrite: false, side: T.DoubleSide }));
+      vol.rotation.x = -Math.PI / 2; vol.position.set(0, f.y, 0); vol.renderOrder = 1;
+      var veg = new T.LineSegments(new T.EdgesGeometry(hg, 25), new T.LineBasicMaterial({ color: 0x546e7a, transparent: true, opacity: 0.6 }));
+      veg.rotation.x = -Math.PI / 2; veg.position.set(0, f.y, 0);
+      extras.push(vol, veg); grp.add(vol); grp.add(veg);
+      if (f.top) {
+        var roof = new T.Mesh(new T.ShapeGeometry(hs), new T.MeshLambertMaterial({ color: 0x8d6e63, transparent: true, opacity: 0.3, depthWrite: false, side: T.DoubleSide }));
+        roof.rotation.x = -Math.PI / 2; roof.position.set(0, f.y + f.h, 0); roof.renderOrder = 1;
+        extras.push(roof); grp.add(roof);
+      }
+    }
+    f._plateObjs = [plate, edge].concat(extras); f.plate = plate;
     this._plateMeshes.push(plate);
     if (!f._fh) {
       f._fh = new T.Mesh(new T.BoxGeometry(0.7, 0.3, 0.7), new T.MeshBasicMaterial({ color: 0x1e88e5 }));
@@ -491,13 +524,7 @@
   };
 
   // Geschosshöhe im 3D-Modus (echte Höhen): aus OSM-Höhe/Geschosszahl, sonst 3 m
-  P.storeyHeight = function () {
-    var l = this.layout || {};
-    if (!l.h3d) return 0;
-    var b = l.building;
-    if (b && b.height > 0 && b.levels > 0) return Math.max(2.4, Math.min(4.5, b.height / b.levels));
-    return 3;
-  };
+  P.storeyHeight = function () { return 0; };
   // Höhe eines Umgebungsgebäudes in Metern (OSM-Tag, sonst Schätzung 7 m)
   P._ctxHeight = function (i) {
     var h = (this.layout.context_h || [])[i];
@@ -506,8 +533,9 @@
 
   // Umgebung aus OSM: flach (Standard) oder – im 3D-Modus – als Quader mit echter Höhe
   P._buildContext = function () {
-    var T = this.T, self = this, h3 = !!this.layout.h3d;
-    var base = h3 ? (this.floors.length ? this.floors[0].y : 0) : (this.floors.length ? this.floors[0].y - 0.4 : -0.4);
+    var T = this.T, self = this, h3 = this.layout.house !== false;
+    var gy = 0; this.floors.forEach(function (f) { if (f.level === 0 || (f.level != null && f.level >= 0 && gy === 0 && f.y === 0)) gy = f.y; });
+    var base = h3 ? gy : gy - 0.4;
     if (this._ctxGrp) { this._bd.remove(this._ctxGrp); this._disposeTree(this._ctxGrp); }
     var grp = this._ctxGrp = new T.Group(); this._bd.add(grp);
     this._ctxMeshes = [];
@@ -529,20 +557,6 @@
       grp.add(m); self._ctxMeshes.push(m);
     });
     this._applyRot();
-  };
-
-  // Eigenes Gebäude im 3D-Modus: durchscheinende Hülle über allen Etagen
-  P._buildShell = function () {
-    var T = this.T;
-    if (!this.layout.h3d || !this.bld || !this.floors.length) return;
-    var f0 = this.floors[0], top = this.floors[this.floors.length - 1].y + this.gap, hh = this.bld.height > 0 ? Math.max(this.bld.height, top - f0.y) : top - f0.y;
-    var pts = this.bld.points, shape = new T.Shape(pts.map(function (q) { return new T.Vector2(q[0], -q[1]); }));
-    var geo = new T.ExtrudeGeometry(shape, { depth: hh, bevelEnabled: false });
-    var m = new T.Mesh(geo, new T.MeshLambertMaterial({ color: 0x90a4ae, transparent: true, opacity: 0.13, depthWrite: false }));
-    m.rotation.x = -Math.PI / 2; m.position.y = f0.y; m.renderOrder = 5;
-    var eg = new T.LineSegments(new T.EdgesGeometry(geo, 25), new T.LineBasicMaterial({ color: 0x546e7a, transparent: true, opacity: 0.75 }));
-    eg.rotation.x = -Math.PI / 2; eg.position.y = f0.y;
-    this.world.add(m); this.world.add(eg);
   };
 
   P._disposeTree = function (o) {
@@ -571,10 +585,11 @@
     this.layout.rot = deg; this._applyRot();
     if (final !== false) this._emitChange();
   };
-  P.setH3d = function (on) {
-    this.layout.h3d = !!on; this._emitChange();
-    this.setData(this.data, this.layout, true); this.fit();
+  P.setHouse = function (on) {
+    this.layout.house = !!on; this._emitChange();
+    this.setData(this.data, this.layout, true);
   };
+  P.house = function () { return this.layout.house !== false; };
 
   P._buildRoom = function (r) {
     var T = this.T, f = this.floors.filter(function (x) { return x.key === r.floor; })[0];
@@ -806,6 +821,22 @@
         this._drag = { type: "resize", key: hs[0].object.userData.handle };
         this.controls.enabled = false; return;
       }
+      var vh = this.ray.intersectObjects(this._vh || [], false);
+      if (vh.length) {
+        var vo = vh[0].object.userData, vf = this._floorOf(vo.key);
+        this._freezeAll();
+        if (vo.mid != null) {   // Kantenmitte: neuen Eckpunkt einfügen und gleich ziehen
+          var a = vf.poly[vo.mid], b = vf.poly[(vo.mid + 1) % vf.poly.length];
+          vf.poly.splice(vo.mid + 1, 0, [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]);
+          this._drag = { type: "vtx", key: vo.key, i: vo.mid + 1 };
+        } else if (e.shiftKey || e.altKey) {   // Umschalt/Alt + Klick: Eckpunkt entfernen
+          if (vf.poly.length > 3) { vf.poly.splice(vo.i, 1); this._polyChanged(vf); }
+          else if (this.cb.onNotice) this.cb.onNotice("Ein Polygon braucht mindestens 3 Eckpunkte.");
+          return;
+        } else this._drag = { type: "vtx", key: vo.key, i: vo.i };
+        this._buildPlate(vf); this._buildVerts();
+        this.controls.enabled = false; return;
+      }
       var fhs = this.ray.intersectObjects(this._floorHandles.filter(function (h) { return h.parent && h.parent.visible; }), false);
       if (fhs.length) {
         this._freezeAll();
@@ -879,11 +910,24 @@
       var self3 = this;
       Object.keys(d.orig).forEach(function (id) { self3.pos[id].x = d.orig[id].x + d.dx; self3.pos[id].z = d.orig[id].z + d.dz; });
       this._updateLinks();
+    } else if (d.type === "vtx") {
+      var vf2 = this._floorOf(d.key), pv = this._planePoint(vf2.y);
+      if (!pv) return;
+      vf2.poly[d.i] = [this._snap(pv.x), this._snap(pv.z)];
+      this._buildPlate(vf2); this._buildVerts(true);
     } else if (d.type === "fresize") {
       var fr = this._floorOf(d.key), pt7 = this._planePoint(fr.y);
       if (!pt7) return;
-      fr.bounds.maxX = Math.max(fr.bounds.minX + 3, pt7.x); fr.bounds.maxZ = Math.max(fr.bounds.minZ + 3, pt7.z);
-      this._buildPlate(fr);
+      if (fr.poly) {
+        if (!d.p0) d.p0 = { poly: fr.poly.map(function (q) { return [q[0], q[1]]; }), b: { minX: fr.bounds.minX, minZ: fr.bounds.minZ, maxX: fr.bounds.maxX, maxZ: fr.bounds.maxZ } };
+        var w0 = d.p0.b.maxX - d.p0.b.minX, d0 = d.p0.b.maxZ - d.p0.b.minZ;
+        var sx = Math.max(3, pt7.x - d.p0.b.minX) / w0, sz = Math.max(3, pt7.z - d.p0.b.minZ) / d0;
+        fr.poly = d.p0.poly.map(function (q) { return [d.p0.b.minX + (q[0] - d.p0.b.minX) * sx, d.p0.b.minZ + (q[1] - d.p0.b.minZ) * sz]; });
+        fr.bounds.maxX = d.p0.b.minX + w0 * sx; fr.bounds.maxZ = d.p0.b.minZ + d0 * sz;
+      } else {
+        fr.bounds.maxX = Math.max(fr.bounds.minX + 3, pt7.x); fr.bounds.maxZ = Math.max(fr.bounds.minZ + 3, pt7.z);
+      }
+      this._buildPlate(fr); this._buildVerts();
     } else if (d.type === "resize") {
       var r2 = this.rooms[d.key], f2 = this._floorOf(r2.floor), pt4 = this._planePoint(f2.y + 0.02);
       if (!pt4) return;
@@ -906,6 +950,7 @@
       return;
     }
     if (d && d.type === "fresize") { this._commitFloors(); this._emitChange(); return; }
+    if (d && d.type === "vtx") { this._polyChanged(this._floorOf(d.key)); return; }
     if (d) {
       if (d.type === "room") d.inside.forEach(this._commitNode, this), this._commitRoom(d.key);
       else if (d.type === "resize") this._commitRoom(d.key);
@@ -944,12 +989,16 @@
     var self = this;
     this.floors.forEach(function (f) {
       if (!self.layout.floors[f.key]) self.layout.floors[f.key] = { x: f.bounds.minX, z: f.bounds.minZ, w: f.bounds.maxX - f.bounds.minX, d: f.bounds.maxZ - f.bounds.minZ };
+      if (f.poly && !self.layout.floors[f.key].poly) self.layout.floors[f.key].poly = f.poly.map(function (q) { return [q[0], q[1]]; });
     });
   };
   P._commitFloors = function () {
     var self = this;
     this.floors.forEach(function (f) {
-      self.layout.floors[f.key] = { x: f.bounds.minX, z: f.bounds.minZ, w: f.bounds.maxX - f.bounds.minX, d: f.bounds.maxZ - f.bounds.minZ };
+      var o = self.layout.floors[f.key] = Object.assign({}, self.layout.floors[f.key] || {},
+        { x: f.bounds.minX, z: f.bounds.minZ, w: f.bounds.maxX - f.bounds.minX, d: f.bounds.maxZ - f.bounds.minZ });
+      if (f.poly) o.poly = f.poly.map(function (q) { return [Math.round(q[0] * 100) / 100, Math.round(q[1] * 100) / 100]; });
+      else delete o.poly;
     });
   };
   P._commitFloorMove = function (d) {
@@ -961,9 +1010,77 @@
     Object.keys(d.orig).forEach(function (id) { self._commitNode(id); });
     (lay.walls[d.key] || []).forEach(function (w) { w[0] += d.dx; w[2] += d.dx; w[1] += d.dz; w[3] += d.dz; });
     f.bounds = { minX: f.bounds.minX + d.dx, maxX: f.bounds.maxX + d.dx, minZ: f.bounds.minZ + d.dz, maxZ: f.bounds.maxZ + d.dz };
+    if (f.poly) f.poly = f.poly.map(function (q) { return [q[0] + d.dx, q[1] + d.dz]; });
     this._commitFloors();
     this._emitChange();
     this.setData(this.data, lay, true);
+  };
+
+  // ── Ebenen: Eckpunkte (Polygon), Höhe, Geschosshöhe ───────────────────────
+  P._bboxOf = function (poly) {
+    var b = { minX: 1e9, minZ: 1e9, maxX: -1e9, maxZ: -1e9 };
+    poly.forEach(function (q) { b.minX = Math.min(b.minX, q[0]); b.maxX = Math.max(b.maxX, q[0]); b.minZ = Math.min(b.minZ, q[1]); b.maxZ = Math.max(b.maxZ, q[1]); });
+    return b;
+  };
+  P._polyChanged = function (f) {
+    f.bounds = this._bboxOf(f.poly);
+    this._commitFloors(); this._emitChange();
+    this._buildPlate(f); this._buildVerts();
+  };
+  // Griffe für die gewählte Ebene: Eckpunkte (rund) und Kantenmitten zum Einfügen (klein, durchscheinend)
+  P._buildVerts = function (keep) {
+    var T = this.T, self = this;
+    (this._vh || []).forEach(function (h) { if (h.parent) h.parent.remove(h); h.geometry.dispose(); h.material.dispose(); });
+    this._vh = [];
+    if (!this.edit || this.floorSel === "all") return;
+    var f = this._floorOf(this.floorSel);
+    if (!f || !f.poly) return;
+    var n = f.poly.length;
+    f.poly.forEach(function (q, i) {
+      var h = new T.Mesh(new T.SphereGeometry(0.3, 12, 8), new T.MeshBasicMaterial({ color: 0xff7043, depthTest: false, transparent: true }));
+      h.position.set(q[0], f.y + 0.25, q[1]); h.renderOrder = 20; h.userData = { key: f.key, i: i };
+      f.group.add(h); self._vh.push(h);
+      var r = f.poly[(i + 1) % n];
+      var m = new T.Mesh(new T.SphereGeometry(0.2, 10, 6), new T.MeshBasicMaterial({ color: 0x4caf50, depthTest: false, transparent: true, opacity: 0.75 }));
+      m.position.set((q[0] + r[0]) / 2, f.y + 0.25, (q[1] + r[1]) / 2); m.renderOrder = 20; m.userData = { key: f.key, mid: i };
+      f.group.add(m); self._vh.push(m);
+    });
+  };
+  P.floorProps = function (key) {
+    var f = this._floorOf(key); if (!f) return null;
+    var st = this.layout.floors[key] || {};
+    return { key: key, name: f.name, elev: f.y, h: f.h, poly: !!f.poly, autoElev: typeof st.elev !== "number" };
+  };
+  P.setFloorProps = function (key, p) {
+    var f = this._floorOf(key); if (!f) return;
+    this._freezeAll();
+    var o = this.layout.floors[key];
+    if (p.elev != null && isFinite(p.elev)) o.elev = Math.max(-200, Math.min(500, p.elev));
+    if (p.h != null && isFinite(p.h) && p.h > 0) o.h = Math.max(1, Math.min(30, p.h));
+    this._emitChange(); this.setData(this.data, this.layout, true);
+  };
+  P.floorToPolygon = function (key) {
+    var f = this._floorOf(key); if (!f) return;
+    this._freezeAll();
+    this.layout.floors[key].poly = (f.poly || f._pts).map(function (q) { return [Math.round(q[0] * 4) / 4, Math.round(q[1] * 4) / 4]; });
+    this._emitChange(); this.setData(this.data, this.layout, true);
+  };
+  P.floorToRect = function (key) {
+    var f = this._floorOf(key); if (!f) return;
+    this._freezeAll(); delete this.layout.floors[key].poly;
+    this._emitChange(); this.setData(this.data, this.layout, true);
+  };
+  // Alle Ebenen auf realistische Höhen setzen: Erdgeschoss (Ebene 0) auf 0, Keller darunter, je 3,2 m
+  P.autoHeights = function () {
+    this._freezeAll();
+    var self = this, base = 0, bi = -1;
+    this.floors.forEach(function (f, i) { if (bi < 0 && f.level != null && f.level >= 0) bi = i; });
+    if (bi >= 0) base = bi;
+    this.floors.forEach(function (f, i) {
+      var o = self.layout.floors[f.key]; o.elev = (i - base) * REAL_GAP; o.h = DEF_H;
+    });
+    this.layout.gap = null;
+    this._emitChange(); this.setData(this.data, this.layout, true);
   };
 
   // ── Wände zeichnen / löschen, Gebäude wählen, Drop aus der Geräteliste ─────
@@ -1160,7 +1277,7 @@
   P.resetNode = function (id) { delete this.layout.nodes[id]; this._emitChange(); this.setData(this.data, this.layout, true); };
   P.resetLayout = function () {
     var l = this.layout;   // OSM-Umriss und Abstand bleiben, alles andere wird zurückgesetzt
-    this.layout = { rooms: {}, nodes: {}, floors: {}, walls: {}, building: l.building || null, context: l.context || [], context_h: l.context_h || [], gap: l.gap || null, geo: l.geo || null, rot: l.rot || 0, h3d: !!l.h3d };
+    this.layout = { rooms: {}, nodes: {}, floors: {}, walls: {}, building: l.building || null, context: l.context || [], context_h: l.context_h || [], gap: l.gap || null, geo: l.geo || null, rot: l.rot || 0, house: l.house !== false };
     this._emitChange(); this.setData(this.data, this.layout, true);
   };
   P.clearBuilding = function () { this.layout.building = null; this.layout.context = []; this.layout.context_h = []; this.layout.floors = {}; this._emitChange(); this.setData(this.data, this.layout, true); };
