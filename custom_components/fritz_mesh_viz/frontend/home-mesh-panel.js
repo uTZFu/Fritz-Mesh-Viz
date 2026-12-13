@@ -59,6 +59,12 @@ function linkKey(l) {
   if (l.net === "lan") return "LAN";
   return l.net;
 }
+// Zigbee-Router-Nachbarschaft (Sibling/Neighbor): kein Eltern-Kind-Pfad, nur Funkreichweite → macht das Netz unlesbar
+function isWeakZb(l) {
+  if (l.net !== "zigbee") return false;
+  var r = String(l.relationship || "").toLowerCase();
+  return r === "neighbor" || r === "sibling" || r === "sibling/none" || r === "none" || r === "previous child";
+}
 var KEY_ORDER = ["2.4", "5", "6", "LAN", "zigbee", "ble", "thread", "mobile", "unknown"];
 var KEYMAP = {};   // Knoten-ID → Liste der Netze, in denen der Knoten Verbindungen hat
 
@@ -219,7 +225,7 @@ class HomeMeshPanel extends HTMLElement {
     this._ready = false; this._svg = null; this._g = null; this._zoom = null;
     this._lg = null; this._ng = null; this._savedT = null; this._fitted = false;
     this._nd = []; this._ld = []; this._pos = {}; this._narrow = false; this._search = "";
-    this._f = { activeOnly: false, unknownBle: false, badges: true, radial: false, sigdist: true };
+    this._f = { activeOnly: false, unknownBle: false, badges: true, radial: false, sigdist: true, group: true, zbnb: false };
     this._tool = "move"; this._mode = "graph"; this._map = null; this._layout = null; this._floorSel = "all"; this._view = "3d"; this._edit = false;
     var self = this;
     CHIPS.forEach(function (k) { self._f[k] = true; });
@@ -323,6 +329,7 @@ class HomeMeshPanel extends HTMLElement {
     svg.on("dblclick", () => this._fitNow());
     svg.on("click", () => this._undim());
     this._svg = svg; this._g = g; this._zoom = zoom;
+    this._gg = g.append("g");
     this._lg = g.append("g");
     this._bg = g.append("g");
     this._ng = g.append("g");
@@ -344,6 +351,72 @@ class HomeMeshPanel extends HTMLElement {
     return n._hay;
   }
 
+  // Zellen je Etage/Bereich berechnen. Hubs (Master, Koordinator, HA, Border Router) bleiben frei.
+  _groupLayout(nd, W, H) {
+    var d = this._data || {}, areas = {}, floors = {};
+    (d.areas || []).forEach(a => { areas[a.id] = a; });
+    (d.floors || []).forEach(f => { floors[f.id] = f; });
+    var by = {};   // floorKey → areaKey → [nodes]
+    nd.forEach(n => {
+      if (HUB_ROLES[n.role] || TIER0[n.role]) return;
+      var a = areas[n.area_id], fid = n.floor_id || (a && a.floor_id) || "";
+      var ak = a ? a.id : "";
+      ((by[fid] = by[fid] || {})[ak] = by[fid][ak] || []).push(n);
+    });
+    var fkeys = Object.keys(by).sort((x, y) => {
+      if (x === "") return 1; if (y === "") return -1;   // "Ohne Etage" ganz unten
+      return ((floors[y] || {}).level || 0) - ((floors[x] || {}).level || 0);   // höchste Etage oben
+    });
+    var cells = [], of = {};
+    if (!fkeys.length) return { cells: cells, of: of };
+    var pad = 14, total = 0, rowsInfo = [];
+    fkeys.forEach(fk => {
+      var aks = Object.keys(by[fk]).sort((x, y) => by[fk][y].length - by[fk][x].length);
+      var cnt = aks.reduce((s, k) => s + by[fk][k].length, 0);
+      var cellW = {}; aks.forEach(k => { cellW[k] = Math.max(150, Math.sqrt(by[fk][k].length) * 64); });
+      // Bereiche in Zeilen umbrechen
+      var maxW = Math.max(520, W - 80), rows = [[]], rw = 0;
+      aks.forEach(k => { if (rw + cellW[k] > maxW && rows[rows.length - 1].length) { rows.push([]); rw = 0; } rows[rows.length - 1].push(k); rw += cellW[k] + pad; });
+      var rowH = rows.map(r => Math.max.apply(null, r.map(k => Math.max(120, Math.sqrt(by[fk][k].length) * 64))));
+      var h = rowH.reduce((s, x) => s + x + pad, 0) + 34;
+      rowsInfo.push({ fk: fk, aks: aks, rows: rows, rowH: rowH, cellW: cellW, h: h });
+      total += h + 26;
+    });
+    var y0 = H / 2 - total / 2;
+    rowsInfo.forEach(ri => {
+      var fl = floors[ri.fk], top = y0, y = y0 + 34;
+      ri.rows.forEach((r, i) => {
+        var rowW = r.reduce((s, k) => s + ri.cellW[k] + pad, -pad), x = W / 2 - rowW / 2;
+        r.forEach(k => {
+          var c = { floor: ri.fk, area: k, fname: fl ? fl.name : "Ohne Etage", aname: k ? (areas[k] || {}).name || k : "Ohne Bereich",
+            x: x, y: y, w: ri.cellW[k], h: ri.rowH[i], cx: x + ri.cellW[k] / 2, cy: y + ri.rowH[i] / 2, n: by[ri.fk][k].length };
+          cells.push(c); by[ri.fk][k].forEach(n => { of[n.id] = c; });
+          x += ri.cellW[k] + pad;
+        });
+        y += ri.rowH[i] + pad;
+      });
+      cells.push({ band: true, floor: ri.fk, fname: fl ? fl.name : "Ohne Etage", x: W / 2 - Math.max(520, W - 80) / 2 - 10, y: top, w: Math.max(520, W - 80) + 20, h: ri.h });
+      y0 += ri.h + 26;
+    });
+    return { cells: cells, of: of };
+  }
+
+  _drawGroups() {
+    if (!this._gg) return;
+    var cells = this._groups ? this._groups.cells : [];
+    var sel = this._gg.selectAll("g.grp").data(cells, c => c.floor + "|" + (c.area == null ? "#band" : c.area));
+    sel.exit().remove();
+    var ent = sel.enter().append("g").attr("class", "grp").attr("pointer-events", "none");
+    ent.append("rect"); ent.append("text");
+    var all = ent.merge(sel);
+    all.select("rect").attr("x", c => c.x).attr("y", c => c.y).attr("width", c => c.w).attr("height", c => c.h)
+      .attr("rx", c => c.band ? 16 : 10).attr("fill", c => c.band ? "rgba(120,144,156,0.07)" : "rgba(120,144,156,0.10)")
+      .attr("stroke", "rgba(120,144,156,0.45)").attr("stroke-dasharray", c => c.band ? "6 4" : null);
+    all.select("text").attr("x", c => c.x + 10).attr("y", c => c.y + (c.band ? 20 : 15)).attr("font-size", c => c.band ? 15 : 11)
+      .attr("font-weight", c => c.band ? 700 : 600).attr("fill", "var(--secondary-text-color,#667)")
+      .text(c => c.band ? c.fname : c.aname + " (" + c.n + ")");
+  }
+
   _visible() {
     var f = this._f;
     var raw = (this._data && this._data.nodes) || [];
@@ -363,7 +436,7 @@ class HomeMeshPanel extends HTMLElement {
     var ids = {};
     nodes.forEach(n => { ids[n.id] = true; });
     var links = ((this._data && this._data.links) || []).filter(l =>
-      ids[lsrc(l)] && ids[ltgt(l)] && (l.net === "host" || f[linkKey(l)] !== false));
+      ids[lsrc(l)] && ids[ltgt(l)] && (l.net === "host" || f[linkKey(l)] !== false) && (f.zbnb || !isWeakZb(l)));
     return { nodes: nodes, links: links };
   }
 
@@ -428,6 +501,20 @@ class HomeMeshPanel extends HTMLElement {
       var R = Math.min(W, H) / 2 - 40;
       this._sim.force("radial", d3.forceRadial(d => nodeTier(d) === 0 ? 0 : nodeTier(d) === 1 ? R * 0.45 : R * 0.9, W / 2, H / 2).strength(0.12));
     }
+    // Gruppierung: Etagen als Bänder, Bereiche als Zellen; Endgeräte werden zu ihrer Zelle gezogen
+    this._groups = null;
+    var grouped = this._f.group !== false && !this._f.radial;
+    if (grouped) {
+      var gr = this._groupLayout(nd, W, H);
+      this._groups = gr;
+      if (gr.cells.length > 1) {
+        this._sim.force("link", d3.forceLink(phys).id(d => d.id).distance(l => Math.min(dist(l), 90)).strength(l => l.assumed ? 0.02 : 0.05).iterations(1))
+          .force("x", d3.forceX(d => (gr.of[d.id] || { cx: W / 2 }).cx).strength(d => (gr.of[d.id] ? 0.75 : 0.02)))
+          .force("y", d3.forceY(d => (gr.of[d.id] || { cy: H / 2 }).cy).strength(d => (gr.of[d.id] ? 0.75 : 0.02)))
+          .force("center", null).force("charge", d3.forceManyBody().strength(d => gr.of[d.id] ? -60 : -600).distanceMax(200));
+      }
+    }
+    this._drawGroups();
     if (warm) this._sim.alpha(0.3);
 
     // ── Links ────────────────────────────────────────────────────────────
@@ -681,11 +768,26 @@ class HomeMeshPanel extends HTMLElement {
 
   _h3dButton() {
     var b = this.querySelector("#mh3d"); if (!b || !this._map) return;
-    var on = !!this._map.layout.h3d;
+    var on = this._map.house();
     b.classList.toggle("on", on);
-    var g = this.querySelector("#mgap"); if (g) g.disabled = on;
+    this._floorEdit();
+    var gs = this.querySelector("#mgap"); if (gs && this._map.gap) gs.value = this._map.gap;
     var r = this.querySelector("#mrot"); if (r) { r.value = this._map.getRot(); var rv = this.querySelector("#mrotv"); if (rv) rv.textContent = r.value + "°"; }
     var c = this.querySelector("#cmp"); if (c) c.style.display = "block";
+  }
+
+  // Ebenen-Eigenschaften (Höhe, Geschosshöhe, Polygon) – nur im Bearbeiten-Modus mit gewählter Etage
+  _floorEdit() {
+    var box = this.querySelector("#mfe"); if (!box || !this._map) return;
+    var key = this._floorSel, p = key && key !== "all" ? this._map.floorProps(key) : null;
+    box.style.display = this._edit && p ? "flex" : "none";
+    if (!p) return;
+    var q = id => this.querySelector(id);
+    if (document.activeElement !== q("#mfelev")) q("#mfelev").value = Math.round(p.elev * 100) / 100;
+    if (document.activeElement !== q("#mfeh")) q("#mfeh").value = p.h;
+    q("#mfpoly").classList.toggle("on", p.poly);
+    q("#mfrect").style.display = p.poly ? "" : "none";
+    q("#mfpoly").textContent = p.poly ? "Eckpunkte aktiv" : "In Polygon umwandeln";
   }
 
   _geoButton() {
@@ -1003,13 +1105,17 @@ class HomeMeshPanel extends HTMLElement {
       this._fitted = false; this._render();
     });
     q("#cr").classList.toggle("on", !!this._f.radial);
+    on("#cg", () => { this._f.group = this._f.group === false; q("#cg").classList.toggle("on", this._f.group !== false); this._saveFilters(); this._fitted = false; this._render(); });
+    q("#cg").classList.toggle("on", this._f.group !== false);
+    on("#czn", () => { this._f.zbnb = !this._f.zbnb; q("#czn").classList.toggle("on", !!this._f.zbnb); this._saveFilters(); this._render(); });
+    q("#czn").classList.toggle("on", !!this._f.zbnb);
     on("#mv", () => {
       this._view = this._view === "3d" ? "top" : "3d";
       q("#mv").textContent = this._view === "3d" ? "Draufsicht" : "3D-Ansicht";
       if (this._map) this._map.setView(this._view);
     });
     var mf = q("#mf");
-    if (mf) mf.addEventListener("change", () => { this._floorSel = mf.value; if (this._map) this._map.setFloor(mf.value); });
+    if (mf) mf.addEventListener("change", () => { this._floorSel = mf.value; if (this._map) this._map.setFloor(mf.value); this._floorEdit(); });
     var admin = !(this._hass && this._hass.user && this._hass.user.is_admin === false);
     on("#me", () => {
       this._edit = !this._edit;
@@ -1018,6 +1124,7 @@ class HomeMeshPanel extends HTMLElement {
       q("#sel").style.display = "none";
       if (!this._edit) { q("#dl").style.display = "none"; q("#mdl").classList.remove("on"); }
       if (this._map) this._map.setEdit(this._edit);
+      this._floorEdit();
       if (this._edit && this._view !== "top") { this._view = "top"; q("#mv").textContent = "3D-Ansicht"; if (this._map) this._map.setView("top"); }
       this._hint();
     });
@@ -1039,7 +1146,13 @@ class HomeMeshPanel extends HTMLElement {
     if (dls) dls.addEventListener("input", () => this._renderDevList());
     on("#mosm", () => this._loadOsm());
     on("#mgeo", () => this._geoCycle());
-    on("#mh3d", () => { if (this._map) { this._map.setH3d(!this._map.layout.h3d); this._h3dButton(); } });
+    on("#mh3d", () => { if (this._map) { this._map.setHouse(!this._map.house()); this._h3dButton(); } });
+    var fk = () => this._floorSel;
+    var num = (id, k) => { var e = q(id); if (e) e.addEventListener("change", () => { var v = parseFloat(String(e.value).replace(",", ".")); if (this._map && isFinite(v) && fk() && fk() !== "all") { var o = {}; o[k] = v; this._map.setFloorProps(fk(), o); this._floorEdit(); } }); };
+    num("#mfelev", "elev"); num("#mfeh", "h");
+    on("#mfpoly", () => { if (this._map && fk() !== "all") { this._map.floorToPolygon(fk()); this._floorEdit(); this._hint(); } });
+    on("#mfrect", () => { if (this._map && fk() !== "all") { this._map.floorToRect(fk()); this._floorEdit(); } });
+    on("#mfreal", () => { if (this._map) { this._map.autoHeights(); this._floorEdit(); this._status2("Ebenen auf reale Höhen gesetzt (Erdgeschoss = 0 m, Keller darunter)"); } });
     var rot = q("#mrot");
     if (rot) {
       var rv = () => { q("#mrotv").textContent = rot.value + "°"; };
@@ -1131,6 +1244,8 @@ class HomeMeshPanel extends HTMLElement {
     ${chips}
     <button class="chip" id="cu">Unbekannte BLE</button>
     <button class="chip" id="cd" title="Linienl&auml;nge zeigt die Signalqualit&auml;t: starkes Signal = kurz, schwach = lang (2,4&nbsp;GHz reicht weiter als 5/6&nbsp;GHz). N&auml;herungswert f&uuml;r die Entfernung.">Abstand nach Signal</button>
+    <button class="chip on" id="cg" title="Ger&auml;te nach Etage und Bereich (Raum) gruppieren: Etagen als B&auml;nder, Bereiche als Zellen. Ger&auml;te ohne Bereich landen unten.">Nach Etage/Raum</button>
+    <button class="chip" id="czn" title="Zigbee-Router-Nachbarschaft (Sibling/Neighbor) zus&auml;tzlich zu den Eltern-Kind-Pfaden anzeigen. Standard: aus, weil sie das Netz unlesbar machen.">Zigbee-Nachbarn</button>
     <button class="chip" id="cr" title="Ringlayout: Master innen, Router mittig, Endger&auml;te au&szlig;en (wie die HA-Visualisierungen)">Ringlayout</button>
     <button class="chip" id="cq" title="Messwert in der Mitte jeder Verbindung anzeigen: LQI (Zigbee/Thread), RSSI (Bluetooth), Verbindungsrate (WLAN/LAN)">Qualit&auml;tswerte</button>
     <button class="chip on" id="zscan" title="ZHA-Nachbartabellen neu einlesen (wie in der ZHA-Visualisierung)" style="opacity:1">ZHA-Scan</button>
@@ -1139,7 +1254,7 @@ class HomeMeshPanel extends HTMLElement {
   <div class="fb" id="mb" style="display:none">
     <label style="font-size:12px">Etage <select id="mf"><option value="all">Alle Etagen</option></select></label>
     <button class="chip on" id="mv" style="opacity:1">Draufsicht</button>
-    <button class="chip" id="mh3d" title="Geb&auml;ude in echter H&ouml;he: Umgebung aus OSM als Quader (H&ouml;he aus OSM-Tags, sonst gesch&auml;tzt 7&nbsp;m), eigenes Haus als durchscheinende H&uuml;lle, Etagen mit realer Geschossh&ouml;he">3D-Geb&auml;ude</button>
+    <button class="chip" id="mh3d" title="Haus anzeigen: jede Etage als durchscheinender Baukörper über ihrer Grundfläche (mit Dach auf der obersten), Umgebungsgebäude aus OSM als Quader">3D-Haus</button>
     <button class="chip" id="mgeo" title="Echte Karte unter dem Grundriss: aus → Stra&szlig;enkarte (OpenStreetMap) → Satellit (Esri)">Karte: aus</button>
     <button class="chip" id="me" title="R&auml;ume, Etagen und Ger&auml;te per Drag &amp; Drop verschieben und skalieren">Bearbeiten</button>
     <span id="mtools" style="display:none;align-items:center;gap:6px;flex-wrap:wrap">
@@ -1149,7 +1264,15 @@ class HomeMeshPanel extends HTMLElement {
       <button class="chip" id="t-erase" title="Wand anklicken zum L&ouml;schen">Wand l&ouml;schen</button>
       <label style="font-size:12px" title="Hintergrundkarte und Umgebung gegen den Grundriss drehen (Ausrichtung/Norden korrigieren). Gedreht wird um den Standortpunkt.">Drehung <input type="range" id="mrot" min="-180" max="180" step="1" value="0" style="vertical-align:middle;width:110px"> <span id="mrotv" style="display:inline-block;min-width:34px">0&deg;</span></label>
       <button class="chip" id="mrot0" title="Drehung zur&uuml;cksetzen">0&deg;</button>
-      <label style="font-size:12px" title="Abstand zwischen den Etagen in der 3D-Ansicht">Abstand <input type="range" id="mgap" min="4" max="24" step="1" value="10" style="vertical-align:middle;width:80px"></label>
+      <span id="mfe" style="display:none;align-items:center;gap:6px;flex-wrap:wrap">
+        <label style="font-size:12px" title="Höhe der Unterkante dieser Etage über dem Erdboden in Metern (Keller negativ)">Höhe m <input type="number" id="mfelev" step="0.1" style="width:64px"></label>
+        <label style="font-size:12px" title="Geschosshöhe in Metern">Geschoss m <input type="number" id="mfeh" step="0.1" min="1" max="30" style="width:54px"></label>
+        <button class="chip" id="mfpoly" title="Grundfläche in Eckpunkte umwandeln: orange Punkt ziehen = verschieben, grüne Kantenmitte ziehen = Punkt einfügen, Umschalt/Alt + Klick auf Punkt = entfernen">In Polygon umwandeln</button>
+        <button class="chip" id="mfrect" title="Zurück zum Rechteck" style="display:none">Rechteck</button>
+        <button class="chip" id="mfreal" title="Alle Etagen: Erdgeschoss auf 0 m, jede Ebene 3,2 m höher bzw. tiefer">Reale Höhen</button>
+        <span class="sep"></span>
+      </span>
+      <label style="font-size:12px" title="Abstand zwischen den Etagen in der 3D-Ansicht">Abstand <input type="range" id="mgap" min="2.4" max="24" step="0.2" value="10" style="vertical-align:middle;width:80px"></label>
       <button class="chip" id="mdl">Ger&auml;teliste</button>
       <button class="chip" id="mosm" title="Geb&auml;udeumriss aus OpenStreetMap (nach Best&auml;tigung)">OSM-Umriss laden</button>
       <button class="chip" id="mosmx" style="display:none">Umriss entfernen</button>

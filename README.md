@@ -137,6 +137,13 @@ Bluetooth LE kennt kein Routing; „Router" bedeutet hier Proxy. Border-Router s
 - **Geräteliste**: noch nicht platzierte Geräte per Drag & Drop auf die Etage ziehen.
 - **Tooltips** zeigen in Netz- und Kartenansicht Rolle, Ort (Etage › Bereich), Hersteller/Modell, Firmware, Integration, Zigbee-/BLE-/Thread-Details (IEEE, LQI, RSSI, Scanner, Ext-Adresse …) und die stärksten Verbindungen. Filter *Matter* blendet Matter-Geräte aus, *Ringlayout* ordnet Master innen, Router mittig, Endgeräte außen an.
 
+### Neu in v2.0: Haus, Ebenenhöhe, Polygone, Gruppierung
+
+- **3D-Haus** (Karte): jede Etage wird als durchscheinender Baukörper über ihrer Grundfläche dargestellt, die oberste mit Dach – auch ohne OSM-Daten. Umgebungsgebäude aus OSM erscheinen als Quader. Der Knopf *3D-Haus* schaltet das ein/aus.
+- **Freie Höhe je Ebene** (Bearbeiten → Etage wählen): *Höhe m* (Unterkante, Keller negativ → liegt unter der Karte) und *Geschoss m*; *Reale Höhen* setzt Erdgeschoss = 0 m und je 3,2 m pro Ebene.
+- **Polygon-Grundflächen**: *In Polygon umwandeln* → orange Punkte ziehen, grüne Kantenmitte ziehen = Eckpunkt einfügen, Umschalt/Alt + Klick auf einen Punkt = entfernen (min. 3).
+- **Netz-Ansicht „Nach Etage/Raum"**: Etagen als Bänder, Bereiche als Zellen; Geräte werden zu ihrem Bereich gezogen. Zigbee-Router-Nachbarschaften (Sibling/Neighbor) sind standardmäßig ausgeblendet (Chip *Zigbee-Nachbarn*).
+
 ## Usage
 
 After setup, a **"Home Mesh"** entry appears in the HA sidebar. Click it or navigate directly to:

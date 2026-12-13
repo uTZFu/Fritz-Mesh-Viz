@@ -43,7 +43,7 @@ def _points(raw: Any, limit: int = MAX_POINTS) -> list[list[float]]:
 
 def sanitize(raw: Any) -> dict:
     """Nur bekannte Felder und Zahlen im erlaubten Bereich übernehmen."""
-    out: dict = {"rooms": {}, "nodes": {}, "floors": {}, "walls": {}, "building": None, "context": [], "context_h": [], "gap": None, "geo": None, "rot": 0, "h3d": False}
+    out: dict = {"rooms": {}, "nodes": {}, "floors": {}, "walls": {}, "building": None, "context": [], "context_h": [], "gap": None, "geo": None, "rot": 0, "h3d": False, "house": True}
     if not isinstance(raw, dict):
         return out
     rooms = raw.get("rooms")
@@ -82,7 +82,16 @@ def sanitize(raw: Any) -> dict:
             vals = [_num(f.get(k)) for k in ("x", "z", "w", "d")]
             if None in vals or vals[2] <= 0 or vals[3] <= 0:
                 continue
-            out["floors"][key] = dict(zip(("x", "z", "w", "d"), vals))
+            entry = dict(zip(("x", "z", "w", "d"), vals))
+            elev, fh = _num(f.get("elev")), _num(f.get("h"))
+            if elev is not None and -200 <= elev <= 500:
+                entry["elev"] = round(elev, 2)          # freie Höhe der Ebene in m (Keller negativ)
+            if fh is not None and 1 <= fh <= 30:
+                entry["h"] = round(fh, 2)               # Geschosshöhe in m
+            poly = _points(f.get("poly"), 64)
+            if len(poly) >= 3:
+                entry["poly"] = poly                    # Grundfläche als Polygon (Eckpunkte)
+            out["floors"][key] = entry
     walls = raw.get("walls")
     if isinstance(walls, dict):
         for key, lst in list(walls.items())[:200]:
@@ -126,7 +135,8 @@ def sanitize(raw: Any) -> dict:
     rot = _num(raw.get("rot"))
     if rot is not None:
         out["rot"] = round(((rot + 180) % 360) - 180, 1)
-    out["h3d"] = raw.get("h3d") is True
+    out["h3d"] = raw.get("h3d") is True   # alt (v1.7), nur noch Kompatibilität
+    out["house"] = raw.get("house") is not False
     gap = _num(raw.get("gap"))
     if gap is not None and 2 <= gap <= 40:
         out["gap"] = gap
